@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members  = ["crates/*"]
+
+[workspace.package]
+edition      = "2024"
+license      = "MIT OR Apache-2.0"
+rust-version = "1.88"
+repository   = "https://github.com/lihs-ie/polydocs"
+publish      = false       # internal workspace crates; the binary is shipped via release artifacts
+
+[workspace.dependencies]
+# --- ADR-002 §2 allow-list: usable inside polydocs-domain ----------------------
+serde       = { version = "=1.0.221", features = ["derive"] } # swc_common 12.0.1 expects serde::__private
+serde_json  = "1.0.150"
+thiserror   = "2.0.18"
+async-trait = "0.1.89"
+tokio       = { version = "1.52.3", features = ["rt", "macros", "sync"] }
+mockall     = "0.12.1"
+url         = "2.5.8"
+chrono      = { version = "0.4.44", features = ["serde"] }
+
+# --- Infrastructure-only crates (forbidden inside polydocs-domain) -------------
+bytemuck       = "1.25.0"
+rusqlite       = { version = "0.39.0", features = ["bundled"] }  # 0.40.0 needs nightly (cfg_select!)
+rusqlite_migration = "2.5.0"
+sqlite-vec     = "=0.1.9"              # ADR-003 strict pin (stable default; alpha tarball was broken)
+pulldown-cmark = "0.13.4"
+mdxjs          = "1.0.4"
+markdown       = "1.0.0"
+git2           = "0.21.0"
+lru            = "0.18.0"
+candle-core    = "0.10.2"
+tokenizers     = "0.23.1"
+
+# --- Presentation-only ---------------------------------------------------------
+clap = { version = "4.6.1", features = ["derive"] }
+rmcp = { version = "=1.7.0", features = ["transport-io"] }
+tempfile = "3.23.0"
+proptest = "1.11.0"
+
+[profile.release]
+lto           = "thin"
+codegen-units = 1
+strip         = "symbols"

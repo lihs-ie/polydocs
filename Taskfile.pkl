@@ -1,0 +1,113 @@
+/// polydocs task definitions for pkfire.
+///
+/// Run individual checks: `pkf run check:fmt`, `pkf run check:clippy`, etc.
+/// Run the full gate:     `pkf run check:all`.
+///
+/// The same scripts back the Claude Code hooks under .claude/hooks/ so local
+/// runs and hook-driven runs share one source of truth.
+amends "package://pkg.pkl-lang.org/github.com/mizchi/pkfire/pkfire@0.10.0#/Taskfile.pkl"
+
+local checkFmt = new Task {
+  name = "check:fmt"
+  description = "cargo fmt --all --check"
+  cmd = "cargo fmt --all --check"
+  inputs { "crates/**/*.rs"; "rustfmt.toml" }
+}
+
+local fmt = new Task {
+  name = "fmt"
+  description = "cargo fmt --all"
+  cmd = "cargo fmt --all"
+  inputs { "crates/**/*.rs"; "rustfmt.toml" }
+}
+
+local lint = new Task {
+  name = "lint"
+  description = "cargo fmt --all --check && cargo clippy --all-targets -- -D warnings"
+  cmd = "cargo fmt --all --check && cargo clippy --all-targets -- -D warnings"
+  inputs { "crates/**/*.rs"; "crates/**/Cargo.toml"; "Cargo.toml"; "Cargo.lock" }
+}
+
+local test = new Task {
+  name = "test"
+  description = "cargo test --all"
+  cmd = "cargo test --all"
+  inputs { "crates/**/*.rs"; "crates/**/Cargo.toml"; "Cargo.toml"; "Cargo.lock" }
+}
+
+local build = new Task {
+  name = "build"
+  description = "cargo build --workspace"
+  cmd = "cargo build --workspace"
+  inputs { "crates/**/*.rs"; "crates/**/Cargo.toml"; "Cargo.toml"; "Cargo.lock" }
+}
+
+local eval = new Task {
+  name = "eval"
+  description = "cargo test --workspace eval -- --nocapture"
+  cmd = "cargo test --workspace eval -- --nocapture"
+  inputs { "crates/**/*.rs"; "crates/**/Cargo.toml"; "Cargo.toml"; "Cargo.lock"; "tests/fixtures/**/*.yaml" }
+}
+
+local checkClippy = new Task {
+  name = "check:clippy"
+  description = "cargo clippy --all-targets --workspace -- -D warnings"
+  cmd = "cargo clippy --all-targets --workspace -- -D warnings"
+  inputs { "crates/**/*.rs"; "crates/**/Cargo.toml"; "Cargo.toml"; "Cargo.lock" }
+}
+
+local checkTest = new Task {
+  name = "check:test"
+  description = "cargo test --workspace (TDD Red tolerated; hooks treat non-zero as warning)"
+  cmd = "cargo test --workspace"
+  inputs { "crates/**/*.rs"; "crates/**/Cargo.toml"; "Cargo.toml"; "Cargo.lock" }
+}
+
+local checkFitness = new Task {
+  name = "check:fitness"
+  description = "Architecture fitness: DIP / ADR-002 / sqlite-vec pin / cargo deny / mod cycle"
+  cmd = "bash -c '. .claude/hooks/lib/fitness.sh; run_all_fitness'"
+  inputs {
+    "crates/**/Cargo.toml"
+    "crates/**/*.rs"
+    "Cargo.toml"
+    "deny.toml"
+    ".claude/hooks/lib/fitness.sh"
+    ".claude/hooks/lib/common.sh"
+  }
+}
+
+local checkDeny = new Task {
+  name = "check:deny"
+  description = "cargo deny check bans (workspace dependency direction per ADR-001)"
+  cmd = "cargo deny check bans"
+  inputs { "Cargo.toml"; "Cargo.lock"; "deny.toml"; "crates/**/Cargo.toml" }
+}
+
+local checkCoverage = new Task {
+  name = "check:coverage"
+  description = "cargo tarpaulin (CI runs this; local invocation is opt-in)"
+  cmd = "cargo tarpaulin --workspace --out Xml --fail-under 80"
+  inputs { "crates/**/*.rs"; "crates/**/Cargo.toml"; "Cargo.toml"; "Cargo.lock" }
+}
+
+local checkAll = new Task {
+  name = "check:all"
+  description = "fmt + clippy + test + fitness (hooks run these in parallel; this task is the sequential local gate)"
+  deps { checkFmt; checkClippy; checkTest; checkFitness }
+}
+
+tasks {
+  fmt
+  lint
+  test
+  build
+  eval
+  checkFmt
+  checkClippy
+  checkTest
+  checkFitness
+  checkDeny
+  checkCoverage
+  checkAll
+}

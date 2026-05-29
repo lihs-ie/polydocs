@@ -1,0 +1,34 @@
+[package]
+name         = "polydocs-infrastructure"
+version      = "0.1.0"
+edition.workspace      = true
+license.workspace      = true
+rust-version.workspace = true
+publish.workspace      = true
+
+[dependencies]
+polydocs-domain = { path = "../polydocs-domain" }
+
+# Shared base
+serde       = { workspace = true }
+serde_json  = { workspace = true }
+thiserror   = { workspace = true }
+async-trait = { workspace = true }
+chrono      = { workspace = true }
+bytemuck    = { workspace = true }
+tokio       = { workspace = true, features = ["fs", "process", "time"] }
+
+# Infrastructure-only (forbidden inside polydocs-domain per ADR-002 §2)
+rusqlite       = { workspace = true }
+rusqlite_migration = { workspace = true }
+sqlite-vec     = { workspace = true }   # ADR-003 strict pin enforced at workspace root
+pulldown-cmark = { workspace = true }
+mdxjs          = { workspace = true }
+markdown       = { workspace = true }
+git2           = { workspace = true }
+lru            = { workspace = true }
+candle-core    = { workspace = true }
+tokenizers     = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

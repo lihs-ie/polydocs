@@ -1,0 +1,9 @@
+{
+  "//": "Per-user override for .claude/settings.json. Copy to settings.local.json (gitignored) and tweak. Env vars used by hooks:",
+  "//POLYDOCS_FITNESS_MODE": "warn|block (default block) — downgrade fitness violations to warnings",
+  "//POLYDOCS_ALLOW_DESTRUCTIVE": "1 to disable destructive-operation guard for one session",
+  "//POLYDOCS_SKIP_VERIFY": "1 to disable verify-before-completion (also: append [skip-verify] in commit msg/command)",
+  "env": {
+    "POLYDOCS_FITNESS_MODE": "block"
+  }
+}

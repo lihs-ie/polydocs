@@ -1,0 +1,618 @@
+use std::{collections::HashMap, sync::Arc};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use polydocs_domain::{
+    BaseUrl, BlameEntry, BlameLineInfo, ChunkContent, CommitSha, DocStore, DocStoreError, DocsPath,
+    Document, DocumentIdentifier, FunctionSignature, Library, LibraryIdentifier, LibraryName,
+    StalenessThresholds, Title, Url,
+};
+use rusqlite::{
+    Connection, OptionalExtension, params, params_from_iter,
+    types::{ToSql, Value},
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, MutexGuard};
+
+use super::transaction_gate::transaction_gate;
+
+#[derive(Clone)]
+pub struct SqliteDocStore {
+    connection: Arc<Mutex<Connection>>,
+    transaction_gate: Arc<Mutex<()>>,
+    bypass_transaction_gate: bool,
+}
+
+impl SqliteDocStore {
+    pub fn new(connection: Arc<Mutex<Connection>>) -> Self {
+        let transaction_gate = transaction_gate(&connection);
+        Self {
+            connection,
+            transaction_gate,
+            bypass_transaction_gate: false,
+        }
+    }
+
+    pub fn connection(&self) -> Arc<Mutex<Connection>> {
+        self.connection.clone()
+    }
+
+    pub(super) fn for_unit_of_work(
+        connection: Arc<Mutex<Connection>>,
+        transaction_gate: Arc<Mutex<()>>,
+    ) -> Self {
+        Self {
+            connection,
+            transaction_gate,
+            bypass_transaction_gate: true,
+        }
+    }
+
+    async fn transaction_guard(&self) -> Option<MutexGuard<'_, ()>> {
+        if self.bypass_transaction_gate {
+            None
+        } else {
+            Some(self.transaction_gate.lock().await)
+        }
+    }
+}
+
+#[async_trait]
+impl DocStore for SqliteDocStore {
+    async fn upsert_document(
+        &self,
+        document: &Document,
+    ) -> Result<DocumentIdentifier, DocStoreError> {
+        let _transaction_guard = self.transaction_guard().await;
+        let conn = self.connection.lock().await;
+        let signatures = encode_function_signatures(&document.function_signatures)?;
+        let identifier = conn
+            .query_row(
+                "INSERT INTO documents (
+                    library, path, chunk_index, title, content, url, line_start, line_end,
+                    last_updated, function_signatures
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(library, path, chunk_index) DO UPDATE SET
+                    title = excluded.title,
+                    content = excluded.content,
+                    url = excluded.url,
+                    line_start = excluded.line_start,
+                    line_end = excluded.line_end,
+                    last_updated = excluded.last_updated,
+                    function_signatures = excluded.function_signatures
+                 RETURNING id",
+                params![
+                    document.library.as_str(),
+                    document.path.as_str(),
+                    i64::from(document.chunk_index),
+                    document.title.as_str(),
+                    document.content.as_str(),
+                    document.url.as_str(),
+                    i64::from(document.line_start),
+                    i64::from(document.line_end),
+                    document.last_updated.to_rfc3339(),
+                    signatures,
+                ],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|err| map_sqlite_error(err, None))?;
+        conn.execute("DELETE FROM documents_vec WHERE doc_id = ?1", [identifier])
+            .map_err(|err| map_sqlite_error(err, None))?;
+        DocumentIdentifier::new(identifier).map_err(corruption_from_validation)
+    }
+
+    async fn fts5_search<'a>(
+        &self,
+        query: &str,
+        library: Option<&'a LibraryIdentifier>,
+        limit: usize,
+    ) -> Result<Vec<(DocumentIdentifier, f64)>, DocStoreError> {
+        if limit == 0 {
+            return Ok(vec![]);
+        }
+
+        let _transaction_guard = self.transaction_guard().await;
+        let conn = self.connection.lock().await;
+        let mut results = Vec::new();
+        match library {
+            Some(library) => {
+                let mut statement = conn
+                    .prepare(
+                        "SELECT rowid, rank
+                         FROM documents_fts
+                         WHERE documents_fts MATCH ?1
+                           AND rowid IN (SELECT id FROM documents WHERE library = ?2)
+                         ORDER BY rank
+                         LIMIT ?3",
+                    )
+                    .map_err(|err| map_sqlite_error(err, Some(query)))?;
+                let rows = statement
+                    .query_map(params![query, library.as_str(), limit as i64], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
+                    })
+                    .map_err(|err| map_sqlite_error(err, Some(query)))?;
+                for row in rows {
+                    let (identifier, score) =
+                        row.map_err(|err| map_sqlite_error(err, Some(query)))?;
+                    results.push((DocumentIdentifier::from(identifier), score));
+                }
+            }
+            None => {
+                let mut statement = conn
+                    .prepare(
+                        "SELECT rowid, rank
+                         FROM documents_fts
+                         WHERE documents_fts MATCH ?1
+                         ORDER BY rank
+                         LIMIT ?2",
+                    )
+                    .map_err(|err| map_sqlite_error(err, Some(query)))?;
+                let rows = statement
+                    .query_map(params![query, limit as i64], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
+                    })
+                    .map_err(|err| map_sqlite_error(err, Some(query)))?;
+                for row in rows {
+                    let (identifier, score) =
+                        row.map_err(|err| map_sqlite_error(err, Some(query)))?;
+                    results.push((DocumentIdentifier::from(identifier), score));
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    async fn fetch_documents(
+        &self,
+        documents: &[DocumentIdentifier],
+    ) -> Result<Vec<Document>, DocStoreError> {
+        if documents.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let values = documents
+            .iter()
+            .enumerate()
+            .map(|(index, _)| format!("({index}, ?{})", index + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "WITH requested(ord, id) AS (VALUES {values})
+             SELECT
+                d.id, d.library, d.path, d.chunk_index, d.title, d.content, d.url,
+                d.line_start, d.line_end, d.last_updated, d.function_signatures
+             FROM requested r
+             JOIN documents d ON d.id = r.id
+             ORDER BY r.ord"
+        );
+        let params = documents
+            .iter()
+            .map(|identifier| Value::Integer(identifier.as_i64()))
+            .collect::<Vec<_>>();
+        let _transaction_guard = self.transaction_guard().await;
+        let conn = self.connection.lock().await;
+        let mut statement = conn
+            .prepare(&sql)
+            .map_err(|err| map_sqlite_error(err, None))?;
+        let rows = statement
+            .query_map(params_from_iter(params.iter()), document_from_row)
+            .map_err(|err| map_sqlite_error(err, None))?;
+        let fetched = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| map_sqlite_error(err, None))?
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        if fetched.len() != documents.len() {
+            return Err(DocStoreError::Corruption {
+                detail: "fetch_documents result count did not match requested identifiers".into(),
+            });
+        }
+        Ok(fetched)
+    }
+
+    async fn delete_by_path(
+        &self,
+        library: &LibraryIdentifier,
+        path: &DocsPath,
+    ) -> Result<(), DocStoreError> {
+        let _transaction_guard = self.transaction_guard().await;
+        let conn = self.connection.lock().await;
+        delete_vectors_for_documents(
+            &conn,
+            "SELECT id FROM documents WHERE library = ?1 AND path = ?2",
+            &[&library.as_str() as &dyn ToSql, &path.as_str()],
+        )?;
+        conn.execute(
+            "DELETE FROM documents WHERE library = ?1 AND path = ?2",
+            params![library.as_str(), path.as_str()],
+        )
+        .map_err(|err| map_sqlite_error(err, None))?;
+        Ok(())
+    }
+
+    async fn get_library(
+        &self,
+        identifier: &LibraryIdentifier,
+    ) -> Result<Option<Library>, DocStoreError> {
+        let _transaction_guard = self.transaction_guard().await;
+        let conn = self.connection.lock().await;
+        conn.query_row(
+            "SELECT
+                name, display_name, repo, branch, docs_path, base_url, last_synced_sha, last_synced_at,
+                staleness_fresh_days, staleness_recent_days, staleness_stale_days
+             FROM libraries
+             WHERE name = ?1",
+            [identifier.as_str()],
+            library_from_row,
+        )
+        .optional()
+        .map_err(|err| map_sqlite_error(err, None))?
+        .transpose()
+    }
+
+    async fn upsert_library(&self, library: &Library) -> Result<(), DocStoreError> {
+        let _transaction_guard = self.transaction_guard().await;
+        let conn = self.connection.lock().await;
+        conn.execute(
+            "INSERT INTO libraries (
+                name, display_name, repo, branch, docs_path, base_url, last_synced_sha, last_synced_at,
+                staleness_fresh_days, staleness_recent_days, staleness_stale_days
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(name) DO UPDATE SET
+                display_name = excluded.display_name,
+                repo = excluded.repo,
+                branch = excluded.branch,
+                docs_path = excluded.docs_path,
+                base_url = excluded.base_url,
+                last_synced_sha = excluded.last_synced_sha,
+                last_synced_at = excluded.last_synced_at,
+                staleness_fresh_days = excluded.staleness_fresh_days,
+                staleness_recent_days = excluded.staleness_recent_days,
+                staleness_stale_days = excluded.staleness_stale_days",
+            params![
+                library.identifier.as_str(),
+                library.name.as_str(),
+                library.repo.as_str(),
+                library.branch,
+                library.docs_path.as_str(),
+                library.base_url.as_str(),
+                library.last_synced_sha.as_ref().map(|sha| sha.as_str()),
+                library.last_synced_at.map(|time| time.to_rfc3339()),
+                i64::from(library.staleness_thresholds.fresh_days),
+                i64::from(library.staleness_thresholds.recent_days),
+                i64::from(library.staleness_thresholds.stale_days),
+            ],
+        )
+        .map_err(|err| map_sqlite_error(err, None))?;
+        Ok(())
+    }
+
+    async fn list_libraries(&self) -> Result<Vec<Library>, DocStoreError> {
+        let _transaction_guard = self.transaction_guard().await;
+        let conn = self.connection.lock().await;
+        let mut statement = conn
+            .prepare(
+                "SELECT
+                    name, display_name, repo, branch, docs_path, base_url, last_synced_sha, last_synced_at,
+                    staleness_fresh_days, staleness_recent_days, staleness_stale_days
+                 FROM libraries
+                 ORDER BY name",
+            )
+            .map_err(|err| map_sqlite_error(err, None))?;
+        let rows = statement
+            .query_map([], library_from_row)
+            .map_err(|err| map_sqlite_error(err, None))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|err| map_sqlite_error(err, None))?
+            .into_iter()
+            .collect()
+    }
+
+    async fn delete_library(&self, identifier: &LibraryIdentifier) -> Result<(), DocStoreError> {
+        let _transaction_guard = self.transaction_guard().await;
+        let conn = self.connection.lock().await;
+        delete_vectors_for_documents(
+            &conn,
+            "SELECT id FROM documents WHERE library = ?1",
+            &[&identifier.as_str() as &dyn ToSql],
+        )?;
+        conn.execute(
+            "DELETE FROM libraries WHERE name = ?1",
+            [identifier.as_str()],
+        )
+        .map_err(|err| map_sqlite_error(err, None))?;
+        Ok(())
+    }
+
+    async fn get_blame_entry(
+        &self,
+        library: &LibraryIdentifier,
+        path: &DocsPath,
+        sha: &CommitSha,
+    ) -> Result<Option<BlameEntry>, DocStoreError> {
+        let _transaction_guard = self.transaction_guard().await;
+        let conn = self.connection.lock().await;
+        conn.query_row(
+            "SELECT library, file_path, commit_sha, blame_json, cached_at
+             FROM blame_cache
+             WHERE library = ?1 AND file_path = ?2 AND commit_sha = ?3",
+            params![library.as_str(), path.as_str(), sha.as_str()],
+            blame_entry_from_row,
+        )
+        .optional()
+        .map_err(|err| map_sqlite_error(err, None))?
+        .transpose()
+    }
+
+    async fn upsert_blame_entry(&self, entry: &BlameEntry) -> Result<(), DocStoreError> {
+        let _transaction_guard = self.transaction_guard().await;
+        let conn = self.connection.lock().await;
+        conn.execute(
+            "INSERT INTO blame_cache (library, file_path, commit_sha, blame_json, cached_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(library, file_path, commit_sha) DO UPDATE SET
+                blame_json = excluded.blame_json,
+                cached_at = excluded.cached_at",
+            params![
+                entry.library.as_str(),
+                entry.file_path.as_str(),
+                entry.commit_sha.as_str(),
+                encode_blame_lines(&entry.blame_lines)?,
+                entry.cached_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|err| map_sqlite_error(err, None))?;
+        Ok(())
+    }
+
+    async fn gc_blame_cache(
+        &self,
+        library: &LibraryIdentifier,
+        path: &DocsPath,
+        latest_sha: &CommitSha,
+    ) -> Result<u64, DocStoreError> {
+        let _transaction_guard = self.transaction_guard().await;
+        let conn = self.connection.lock().await;
+        let deleted = conn
+            .execute(
+                "DELETE FROM blame_cache
+                 WHERE library = ?1 AND file_path = ?2 AND commit_sha != ?3",
+                params![library.as_str(), path.as_str(), latest_sha.as_str()],
+            )
+            .map_err(|err| map_sqlite_error(err, None))?;
+        Ok(deleted as u64)
+    }
+}
+
+fn delete_vectors_for_documents(
+    conn: &Connection,
+    select_sql: &str,
+    params: &[&dyn ToSql],
+) -> Result<(), DocStoreError> {
+    let identifiers = conn
+        .prepare(select_sql)
+        .and_then(|mut statement| {
+            statement
+                .query_map(params, |row| row.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .map_err(|err| map_sqlite_error(err, None))?;
+    for identifier in identifiers {
+        conn.execute("DELETE FROM documents_vec WHERE doc_id = ?1", [identifier])
+            .map_err(|err| map_sqlite_error(err, None))?;
+    }
+    Ok(())
+}
+
+fn document_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Document, DocStoreError>> {
+    let identifier = row.get::<_, i64>(0)?;
+    let library = row.get::<_, String>(1)?;
+    let path = row.get::<_, String>(2)?;
+    let chunk_index = row.get::<_, i64>(3)?;
+    let title = row.get::<_, String>(4)?;
+    let content = row.get::<_, String>(5)?;
+    let url = row.get::<_, String>(6)?;
+    let line_start = row.get::<_, i64>(7)?;
+    let line_end = row.get::<_, i64>(8)?;
+    let last_updated = row.get::<_, String>(9)?;
+    let signatures = row.get::<_, Option<String>>(10)?;
+
+    Ok((|| {
+        Ok(Document::new(
+            DocumentIdentifier::new(identifier).map_err(corruption_from_validation)?,
+            LibraryIdentifier::new(library).map_err(corruption_from_validation)?,
+            DocsPath::new(path).map_err(corruption_from_validation)?,
+            u32::try_from(chunk_index).map_err(|_| corruption("invalid chunk_index"))?,
+            Title::new(title).map_err(corruption_from_validation)?,
+            ChunkContent::new(content).map_err(corruption_from_validation)?,
+            url_from_storage(url)?,
+            u32::try_from(line_start).map_err(|_| corruption("invalid line_start"))?,
+            u32::try_from(line_end).map_err(|_| corruption("invalid line_end"))?,
+            parse_time(&last_updated)?,
+            decode_function_signatures(signatures.as_deref())?,
+            None,
+        ))
+    })())
+}
+
+fn library_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Library, DocStoreError>> {
+    let identifier = row.get::<_, String>(0)?;
+    let display_name = row.get::<_, String>(1)?;
+    let repo = row.get::<_, String>(2)?;
+    let branch = row.get::<_, String>(3)?;
+    let docs_path = row.get::<_, String>(4)?;
+    let base_url = row.get::<_, String>(5)?;
+    let last_synced_sha = row.get::<_, Option<String>>(6)?;
+    let last_synced_at = row.get::<_, Option<String>>(7)?;
+    let fresh_days = row.get::<_, i64>(8)?;
+    let recent_days = row.get::<_, i64>(9)?;
+    let stale_days = row.get::<_, i64>(10)?;
+
+    Ok((|| {
+        let identifier = LibraryIdentifier::new(identifier).map_err(corruption_from_validation)?;
+        let mut library = Library::new(
+            identifier.clone(),
+            LibraryName::new(display_name).map_err(corruption_from_validation)?,
+            BaseUrl::new(repo).map_err(corruption_from_validation)?,
+            branch,
+            DocsPath::new(docs_path).map_err(corruption_from_validation)?,
+            BaseUrl::new(base_url).map_err(corruption_from_validation)?,
+        );
+        library.staleness_thresholds = StalenessThresholds::new(
+            u32::try_from(fresh_days).map_err(|_| corruption("invalid fresh threshold"))?,
+            u32::try_from(recent_days).map_err(|_| corruption("invalid recent threshold"))?,
+            u32::try_from(stale_days).map_err(|_| corruption("invalid stale threshold"))?,
+        )
+        .map_err(corruption_from_validation)?;
+        if let Some(sha) = last_synced_sha {
+            let synced_at = last_synced_at
+                .as_deref()
+                .ok_or_else(|| corruption("last_synced_sha without last_synced_at"))?;
+            library.update_synced_sha(
+                CommitSha::new(sha).map_err(corruption_from_validation)?,
+                parse_time(synced_at)?,
+            );
+        }
+        Ok(library)
+    })())
+}
+
+fn blame_entry_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<BlameEntry, DocStoreError>> {
+    let library = row.get::<_, String>(0)?;
+    let file_path = row.get::<_, String>(1)?;
+    let commit_sha = row.get::<_, String>(2)?;
+    let blame_json = row.get::<_, String>(3)?;
+    let cached_at = row.get::<_, String>(4)?;
+
+    Ok((|| {
+        Ok(BlameEntry::new(
+            LibraryIdentifier::new(library).map_err(corruption_from_validation)?,
+            DocsPath::new(file_path).map_err(corruption_from_validation)?,
+            CommitSha::new(commit_sha).map_err(corruption_from_validation)?,
+            decode_blame_lines(&blame_json)?,
+            parse_time(&cached_at)?,
+        ))
+    })())
+}
+
+fn encode_function_signatures(
+    signatures: &[FunctionSignature],
+) -> Result<Option<String>, DocStoreError> {
+    if signatures.is_empty() {
+        return Ok(None);
+    }
+    serde_json::to_string(signatures)
+        .map(Some)
+        .map_err(corruption_from_error)
+}
+
+fn decode_function_signatures(
+    value: Option<&str>,
+) -> Result<Vec<FunctionSignature>, DocStoreError> {
+    match value {
+        Some(value) => serde_json::from_str(value).map_err(corruption_from_error),
+        None => Ok(vec![]),
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct BlameLineRow {
+    sha: String,
+    author_time: String,
+}
+
+fn encode_blame_lines(lines: &HashMap<u32, BlameLineInfo>) -> Result<String, DocStoreError> {
+    let rows = lines
+        .iter()
+        .map(|(line, info)| {
+            (
+                *line,
+                BlameLineRow {
+                    sha: info.sha.as_str().to_string(),
+                    author_time: info.author_time.to_rfc3339(),
+                },
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    serde_json::to_string(&rows).map_err(corruption_from_error)
+}
+
+fn decode_blame_lines(value: &str) -> Result<HashMap<u32, BlameLineInfo>, DocStoreError> {
+    let rows: HashMap<u32, BlameLineRow> =
+        serde_json::from_str(value).map_err(corruption_from_error)?;
+    rows.into_iter()
+        .map(|(line, row)| {
+            Ok((
+                line,
+                BlameLineInfo::new(
+                    CommitSha::new(row.sha).map_err(corruption_from_validation)?,
+                    parse_time(&row.author_time)?,
+                ),
+            ))
+        })
+        .collect()
+}
+
+fn url_from_storage(value: String) -> Result<Url, DocStoreError> {
+    if value.is_empty() {
+        return Ok(Url::default());
+    }
+    Url::new(value).map_err(corruption_from_validation)
+}
+
+fn parse_time(value: &str) -> Result<DateTime<Utc>, DocStoreError> {
+    DateTime::parse_from_rfc3339(value)
+        .map(|time| time.with_timezone(&Utc))
+        .map_err(corruption_from_error)
+}
+
+fn corruption(detail: impl Into<String>) -> DocStoreError {
+    DocStoreError::Corruption {
+        detail: detail.into(),
+    }
+}
+
+fn corruption_from_error(error: impl std::fmt::Display) -> DocStoreError {
+    corruption(error.to_string())
+}
+
+fn corruption_from_validation(error: polydocs_domain::ValidationError) -> DocStoreError {
+    corruption(error.to_string())
+}
+
+fn map_sqlite_error(error: rusqlite::Error, query: Option<&str>) -> DocStoreError {
+    if let Some(query) = query
+        && is_fts5_syntax_error(&error)
+    {
+        return DocStoreError::Fts5SyntaxError {
+            query: query.to_string(),
+        };
+    }
+
+    match &error {
+        rusqlite::Error::SqliteFailure(sqlite_error, message) => match sqlite_error.code {
+            rusqlite::ErrorCode::ConstraintViolation => {
+                DocStoreError::Constraint(message.clone().unwrap_or_else(|| error.to_string()))
+            }
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
+                DocStoreError::Busy(error.to_string())
+            }
+            rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase => {
+                DocStoreError::Corruption {
+                    detail: message.clone().unwrap_or_else(|| error.to_string()),
+                }
+            }
+            _ => DocStoreError::Sqlite(error.to_string()),
+        },
+        _ => DocStoreError::Sqlite(error.to_string()),
+    }
+}
+
+fn is_fts5_syntax_error(error: &rusqlite::Error) -> bool {
+    let message = error.to_string().to_ascii_lowercase();
+    message.contains("fts5") && message.contains("syntax")
+}

@@ -1,0 +1,27 @@
+[package]
+name         = "polydocs-domain"
+version      = "0.1.0"
+edition.workspace      = true
+license.workspace      = true
+rust-version.workspace = true
+publish.workspace      = true
+
+# polydocs-domain MUST NOT depend on any other polydocs-* crate (ADR-001).
+# Direct dependencies are restricted to the ADR-002 §2 allow-list.
+
+[dependencies]
+serde       = { workspace = true }
+thiserror   = { workspace = true }
+async-trait = { workspace = true }
+tokio       = { workspace = true }
+mockall     = { workspace = true, optional = true }
+url         = { workspace = true }
+chrono      = { workspace = true }
+
+[features]
+default = []
+mock = ["dep:mockall"]
+
+[dev-dependencies]
+proptest = { workspace = true }
+serde_json = { workspace = true }

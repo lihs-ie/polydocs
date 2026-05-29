@@ -1,0 +1,363 @@
+use std::{collections::HashMap, sync::Arc};
+
+use chrono::{TimeZone, Utc};
+use polydocs_domain::{
+    BaseUrl, BlameEntry, BlameLineInfo, ChunkContent, CommitSha, DocStore, DocStoreError, DocsPath,
+    Document, DocumentIdentifier, FunctionSignature, Library, LibraryIdentifier, LibraryName,
+    StalenessThresholds, Title, Url,
+};
+use polydocs_infrastructure::dal::{SqliteDocStore, connection::open_connection};
+use rusqlite::params;
+use tokio::sync::Mutex;
+
+fn store() -> (tempfile::TempDir, SqliteDocStore) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let conn = open_connection(&dir.path().join("polydocs.db")).expect("connection");
+    let store = SqliteDocStore::new(Arc::new(Mutex::new(conn)));
+    (dir, store)
+}
+
+fn library(identifier: &str) -> Library {
+    let mut library = Library::new(
+        LibraryIdentifier::new(identifier).unwrap(),
+        LibraryName::new(identifier).unwrap(),
+        BaseUrl::new("https://github.com/vercel/next.js").unwrap(),
+        "main".to_string(),
+        DocsPath::new("docs").unwrap(),
+        BaseUrl::new("https://nextjs.org/docs").unwrap(),
+    );
+    library.staleness_thresholds = StalenessThresholds::new(10, 20, 30).unwrap();
+    library.update_synced_sha(
+        CommitSha::new("abcdef0").unwrap(),
+        Utc.with_ymd_and_hms(2026, 5, 28, 1, 2, 3).unwrap(),
+    );
+    library
+}
+
+fn document(library: &str, path: &str, chunk_index: u32, content: &str) -> Document {
+    Document::new(
+        DocumentIdentifier::new(1).unwrap(),
+        LibraryIdentifier::new(library).unwrap(),
+        DocsPath::new(path).unwrap(),
+        chunk_index,
+        Title::new("Routing").unwrap(),
+        ChunkContent::new(content).unwrap(),
+        Url::new("https://nextjs.org/docs/routing").unwrap(),
+        10,
+        20,
+        Utc.with_ymd_and_hms(2026, 5, 27, 0, 0, 0).unwrap(),
+        vec![FunctionSignature::new("fn route()").unwrap()],
+        None,
+    )
+}
+
+#[tokio::test]
+async fn library_methods_round_trip_and_delete() {
+    let (_dir, store) = store();
+    let nextjs = library("nextjs");
+
+    store.upsert_library(&nextjs).await.unwrap();
+
+    let loaded = store
+        .get_library(&LibraryIdentifier::new("nextjs").unwrap())
+        .await
+        .unwrap()
+        .expect("library");
+    assert_eq!(loaded.identifier.as_str(), "nextjs");
+    assert_eq!(loaded.name.as_str(), "nextjs");
+    assert_eq!(loaded.repo.as_str(), "https://github.com/vercel/next.js");
+    assert_eq!(loaded.last_synced_sha.unwrap().as_str(), "abcdef0");
+    assert_eq!(
+        loaded.staleness_thresholds,
+        StalenessThresholds::new(10, 20, 30).unwrap()
+    );
+    let mut renamed = library("nextjs");
+    renamed.name = LibraryName::new("Next.js").unwrap();
+    store.upsert_library(&renamed).await.unwrap();
+    let renamed = store
+        .get_library(&LibraryIdentifier::new("nextjs").unwrap())
+        .await
+        .unwrap()
+        .expect("renamed library");
+    assert_eq!(renamed.name.as_str(), "Next.js");
+
+    let libraries = store.list_libraries().await.unwrap();
+    assert_eq!(libraries.len(), 1);
+
+    store
+        .delete_library(&LibraryIdentifier::new("nextjs").unwrap())
+        .await
+        .unwrap();
+    assert!(
+        store
+            .get_library(&LibraryIdentifier::new("nextjs").unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn document_error_paths_and_vector_cleanup_are_classified() {
+    let (dir, store) = store();
+    let missing_library = store
+        .upsert_document(&document("nextjs", "docs/missing.md", 0, "missing library"))
+        .await
+        .unwrap_err();
+    assert!(matches!(missing_library, DocStoreError::Constraint(_)));
+
+    store.upsert_library(&library("nextjs")).await.unwrap();
+    let identifier = store
+        .upsert_document(&document("nextjs", "docs/runtime.md", 0, "runtime docs"))
+        .await
+        .unwrap();
+    let raw = open_connection(&dir.path().join("polydocs.db")).expect("raw connection");
+    raw.execute(
+        "INSERT INTO documents_vec (doc_id, embedding) VALUES (?1, ?2)",
+        params![identifier.as_i64(), vec![0_u8; 384 * 4]],
+    )
+    .expect("seed vector");
+    drop(raw);
+
+    store
+        .upsert_document(&document(
+            "nextjs",
+            "docs/runtime.md",
+            0,
+            "runtime docs changed",
+        ))
+        .await
+        .unwrap();
+    let raw = open_connection(&dir.path().join("polydocs.db")).expect("raw connection");
+    let vec_count: i64 = raw
+        .query_row(
+            "SELECT count(*) FROM documents_vec WHERE doc_id = ?1",
+            [identifier.as_i64()],
+            |row| row.get(0),
+        )
+        .expect("vec count");
+    assert_eq!(vec_count, 0);
+
+    assert!(matches!(
+        store.fts5_search(":>", None, 10).await.unwrap_err(),
+        DocStoreError::Fts5SyntaxError { .. }
+    ));
+    assert!(
+        store
+            .fts5_search("runtime", None, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        store
+            .fetch_documents(&[identifier, DocumentIdentifier::new(999).unwrap()])
+            .await
+            .unwrap_err(),
+        DocStoreError::Corruption { .. }
+    ));
+}
+
+#[tokio::test]
+async fn document_methods_upsert_fetch_search_and_delete_by_path() {
+    let (_dir, store) = store();
+    store.upsert_library(&library("nextjs")).await.unwrap();
+    store.upsert_library(&library("react")).await.unwrap();
+
+    let original = document(
+        "nextjs",
+        "docs/routing.md",
+        0,
+        "routing routing routing app router",
+    );
+    let first = store.upsert_document(&original).await.unwrap();
+    let updated = Document::new(
+        DocumentIdentifier::new(999).unwrap(),
+        original.library.clone(),
+        original.path.clone(),
+        original.chunk_index,
+        original.title.clone(),
+        ChunkContent::new("routing updated runtime").unwrap(),
+        original.url.clone(),
+        original.line_start,
+        original.line_end,
+        original.last_updated,
+        original.function_signatures.clone(),
+        None,
+    );
+    let updated_identifier = store.upsert_document(&updated).await.unwrap();
+    assert_eq!(updated_identifier, first);
+    let second = store
+        .upsert_document(&document(
+            "nextjs",
+            "docs/cache.md",
+            0,
+            "routing cache reference",
+        ))
+        .await
+        .unwrap();
+    let react = store
+        .upsert_document(&document("react", "docs/router.md", 0, "routing in react"))
+        .await
+        .unwrap();
+
+    let fetched = store.fetch_documents(&[second, first]).await.unwrap();
+    assert_eq!(
+        fetched
+            .iter()
+            .map(|document| document.identifier)
+            .collect::<Vec<_>>(),
+        vec![second, first]
+    );
+    assert_eq!(fetched[1].content.as_str(), "routing updated runtime");
+    assert_eq!(fetched[0].function_signatures[0].as_str(), "fn route()");
+
+    let all_results = store.fts5_search("routing", None, 10).await.unwrap();
+    assert_eq!(all_results.len(), 3);
+    assert_eq!(all_results[0].0, first);
+
+    let filtered = store
+        .fts5_search(
+            "routing",
+            Some(&LibraryIdentifier::new("nextjs").unwrap()),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        filtered.iter().map(|result| result.0).collect::<Vec<_>>(),
+        vec![first, second]
+    );
+    assert!(!filtered.iter().any(|result| result.0 == react));
+
+    store
+        .delete_by_path(
+            &LibraryIdentifier::new("nextjs").unwrap(),
+            &DocsPath::new("docs/routing.md").unwrap(),
+        )
+        .await
+        .unwrap();
+    let after_delete = store.fts5_search("router", None, 10).await.unwrap();
+    assert!(!after_delete.iter().any(|result| result.0 == first));
+}
+
+#[tokio::test]
+async fn fts5_search_returns_syntax_error_for_symbol_query() {
+    let (_dir, store) = store();
+    store.upsert_library(&library("nextjs")).await.unwrap();
+    store
+        .upsert_document(&document(
+            "nextjs",
+            "docs/runtime.md",
+            0,
+            "Bun serve runtime",
+        ))
+        .await
+        .unwrap();
+
+    let error = store.fts5_search("Bun.serve", None, 10).await.unwrap_err();
+    assert!(matches!(error, DocStoreError::Fts5SyntaxError { .. }));
+}
+
+#[tokio::test]
+async fn blame_cache_methods_round_trip_and_gc_old_commits() {
+    let (_dir, store) = store();
+    store.upsert_library(&library("nextjs")).await.unwrap();
+
+    let mut lines = HashMap::new();
+    lines.insert(
+        12,
+        BlameLineInfo::new(
+            CommitSha::new("abcdef0").unwrap(),
+            Utc.with_ymd_and_hms(2026, 5, 1, 0, 0, 0).unwrap(),
+        ),
+    );
+    let entry = BlameEntry::new(
+        LibraryIdentifier::new("nextjs").unwrap(),
+        DocsPath::new("docs/routing.md").unwrap(),
+        CommitSha::new("abcdef0").unwrap(),
+        lines.clone(),
+        Utc.with_ymd_and_hms(2026, 5, 28, 0, 0, 0).unwrap(),
+    );
+    store.upsert_blame_entry(&entry).await.unwrap();
+
+    let loaded = store
+        .get_blame_entry(
+            &LibraryIdentifier::new("nextjs").unwrap(),
+            &DocsPath::new("docs/routing.md").unwrap(),
+            &CommitSha::new("abcdef0").unwrap(),
+        )
+        .await
+        .unwrap()
+        .expect("blame entry");
+    assert_eq!(loaded.blame_lines, lines);
+
+    let old = BlameEntry::new(
+        LibraryIdentifier::new("nextjs").unwrap(),
+        DocsPath::new("docs/routing.md").unwrap(),
+        CommitSha::new("1234567").unwrap(),
+        HashMap::new(),
+        Utc.with_ymd_and_hms(2026, 5, 28, 0, 0, 0).unwrap(),
+    );
+    store.upsert_blame_entry(&old).await.unwrap();
+    store.upsert_library(&library("react")).await.unwrap();
+    let other_path = BlameEntry::new(
+        LibraryIdentifier::new("nextjs").unwrap(),
+        DocsPath::new("docs/other.md").unwrap(),
+        CommitSha::new("1234567").unwrap(),
+        HashMap::new(),
+        Utc.with_ymd_and_hms(2026, 5, 28, 0, 0, 0).unwrap(),
+    );
+    let other_library = BlameEntry::new(
+        LibraryIdentifier::new("react").unwrap(),
+        DocsPath::new("docs/routing.md").unwrap(),
+        CommitSha::new("1234567").unwrap(),
+        HashMap::new(),
+        Utc.with_ymd_and_hms(2026, 5, 28, 0, 0, 0).unwrap(),
+    );
+    store.upsert_blame_entry(&other_path).await.unwrap();
+    store.upsert_blame_entry(&other_library).await.unwrap();
+
+    let deleted = store
+        .gc_blame_cache(
+            &LibraryIdentifier::new("nextjs").unwrap(),
+            &DocsPath::new("docs/routing.md").unwrap(),
+            &CommitSha::new("abcdef0").unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
+    assert!(
+        store
+            .get_blame_entry(
+                &LibraryIdentifier::new("nextjs").unwrap(),
+                &DocsPath::new("docs/routing.md").unwrap(),
+                &CommitSha::new("1234567").unwrap(),
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_blame_entry(
+                &LibraryIdentifier::new("nextjs").unwrap(),
+                &DocsPath::new("docs/other.md").unwrap(),
+                &CommitSha::new("1234567").unwrap(),
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .get_blame_entry(
+                &LibraryIdentifier::new("react").unwrap(),
+                &DocsPath::new("docs/routing.md").unwrap(),
+                &CommitSha::new("1234567").unwrap(),
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+}

@@ -1,0 +1,47 @@
+# cargo-deny configuration for polydocs.
+#
+# Scope: license compliance, source allow-listing, yanked-version blocking, and
+# duplicate-version reporting. The ADR-001 dependency direction (Domain MUST NOT
+# depend on outer layers, etc.) is enforced by .claude/hooks/lib/fitness.sh —
+# cargo-deny's `bans` ruleset is not a natural fit for workspace-member
+# direction policies (it does not know about layered architectures, and `path`
+# dependencies inherently look like wildcards to it).
+
+[graph]
+all-features = true
+
+[bans]
+multiple-versions     = "warn"
+wildcards             = "deny"
+allow-wildcard-paths  = true        # path-deps inside the workspace are fine
+highlight             = "all"
+workspace-default-features = "allow"
+external-default-features  = "allow"
+
+# Reserved for future use: if upstream crates ever land on a banned list,
+# add `[[bans.deny]]` entries here. Workspace-member direction is enforced
+# by fitness.sh.
+
+[licenses]
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "Unicode-3.0",
+  "MPL-2.0",
+  "CC0-1.0",
+]
+confidence-threshold = 0.8
+
+[advisories]
+yanked  = "deny"
+ignore  = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git      = "deny"
+allow-registry   = ["https://github.com/rust-lang/crates.io-index"]
