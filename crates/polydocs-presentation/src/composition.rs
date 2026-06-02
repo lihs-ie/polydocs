@@ -11,9 +11,9 @@ use std::{path::PathBuf, sync::Arc};
 use async_trait::async_trait;
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 
-use polydocs_domain::RrfParameters;
+use polydocs_domain::{Embedder, RrfParameters};
 use polydocs_infrastructure::{
     dal::{SqliteDocStore, SqliteUnitOfWork, SqliteVecStore},
     embed::{CandleEmbedder, NullEmbedder, mini_lm_model_directory},
@@ -92,6 +92,15 @@ pub struct Infrastructure {
     pub preset_registry: Arc<YamlPresetRegistry>,
     pub config: PolydocsConfig,
     pub clone_root: PathBuf,
+    /// Lazily-loaded shared embedder, memoized so every add/sync/search/eval/
+    /// serve in the process reuses the same loaded model (and the same
+    /// Candle-or-Null fallback decision) instead of re-downloading per builder.
+    ///
+    /// Only the **real** (`with_download`) resolution is cached here. The
+    /// `no_embed=true` search path constructs a throwaway `NullEmbedder`
+    /// locally and never populates or consults this cell, so a `--no-embed`
+    /// search cannot poison index-time embedding for a later `add`/`sync`.
+    embedder: OnceCell<Arc<dyn Embedder>>,
 }
 
 impl Infrastructure {
@@ -138,59 +147,68 @@ impl Infrastructure {
             preset_registry,
             config,
             clone_root,
+            embedder: OnceCell::new(),
         })
+    }
+
+    /// Resolve (and memoize) the shared real embedder.
+    ///
+    /// On first call this attempts `CandleEmbedder::with_download(...)`. When
+    /// the model cannot be loaded (offline, download failure, missing files —
+    /// `POLYDOCS_OFFLINE=1` with no cache) the error is logged and a
+    /// `NullEmbedder` is substituted. The chosen embedder is cached in a
+    /// `OnceCell`, so every subsequent add/sync/search/eval/serve reuses the
+    /// same decision without retrying the download (LAYER 1 of the fallback).
+    ///
+    /// The returned `Arc<dyn Embedder>` is the type erased at the composition
+    /// root: the Use Case layer never sees `CandleEmbedder`/`NullEmbedder`.
+    ///
+    /// Exposed (`pub`) so the composition-level offline-fallback contract test
+    /// can assert the LAYER 1 `Err(error) =>` arm directly: under
+    /// `POLYDOCS_OFFLINE=1` with no cached model this must resolve to a
+    /// `NullEmbedder` without panicking. Production callers reach it only
+    /// transitively via the `build_*_use_case` builders.
+    pub async fn ensure_embedder(&self) -> Arc<dyn Embedder> {
+        self.embedder
+            .get_or_init(|| async {
+                match CandleEmbedder::with_download(&mini_lm_model_directory()).await {
+                    Ok(candle_embedder) => Arc::new(candle_embedder) as Arc<dyn Embedder>,
+                    Err(error) => {
+                        tracing::warn!(
+                            "CandleEmbedder unavailable, falling back to FTS5-only: {error}"
+                        );
+                        Arc::new(NullEmbedder) as Arc<dyn Embedder>
+                    }
+                }
+            })
+            .await
+            .clone()
     }
 
     /// Construct `SearchUseCase` wired to the shared infrastructure.
     ///
-    /// When the embedding model is available (`!no_embed`) the returned use
-    /// case performs hybrid FTS5 + vector search. When `no_embed` is `true`
-    /// or the model cannot be loaded it degrades to FTS5-only search.
+    /// When `no_embed` is `false` the returned use case performs hybrid
+    /// FTS5 + vector search using the shared real embedder (which itself soft-
+    /// falls-back to `NullEmbedder` when the model cannot be loaded). When
+    /// `no_embed` is `true` it is wired with a throwaway `NullEmbedder` and
+    /// degrades to FTS5-only search without ever attempting a model download.
+    ///
+    /// `EmbedPort = Arc<dyn Embedder>`: the concrete embedder is erased to a
+    /// trait object at the composition root. The domain provides
+    /// `impl<T: Embedder + ?Sized> Embedder for Arc<T>`, so `Arc<dyn Embedder>`
+    /// satisfies the `EmbedPort: Embedder` bound. The use case's own
+    /// `Arc<EmbedPort>` field is therefore `Arc<Arc<dyn Embedder>>`; the
+    /// `Arc::new(embedder)` below produces exactly that nesting (do not
+    /// "simplify" it away — the inner `Arc<dyn Embedder>` is the type param).
     pub async fn build_search_use_case(
         &self,
-        _no_embed: bool,
-    ) -> SearchUseCase<SqliteDocStore, SqliteVecStore, NullEmbedder> {
-        let rrf = RrfParameters {
-            alpha: self.config.search.rrf_alpha,
-            beta: self.config.search.rrf_beta,
-            k: self.config.search.rrf_k,
+        no_embed: bool,
+    ) -> SearchUseCase<SqliteDocStore, SqliteVecStore, Arc<dyn Embedder>> {
+        let embedder: Arc<dyn Embedder> = if no_embed {
+            Arc::new(NullEmbedder)
+        } else {
+            self.ensure_embedder().await
         };
-        SearchUseCase::with_config(
-            Arc::clone(&self.doc_store),
-            Arc::clone(&self.vec_store),
-            Arc::new(NullEmbedder),
-            rrf,
-            polydocs_domain::StalenessThresholds::new(
-                self.config.staleness.fresh_days,
-                self.config.staleness.recent_days,
-                self.config.staleness.stale_days,
-            )
-            .unwrap_or_default(),
-        )
-    }
-
-    /// Construct `SearchUseCase` with real embedding support.
-    ///
-    /// Downloads the all-MiniLM-L6-v2 model if not already cached.
-    /// Falls back to `NullEmbedder` on any model loading failure.
-    ///
-    /// `Arc<dyn Embedder>` is used as the `EmbedPort` type parameter.
-    /// The domain provides `impl<T: Embedder + ?Sized> Embedder for Arc<T>`,
-    /// so `Arc<dyn Embedder>` satisfies the `EmbedPort: Embedder` bound while
-    /// still allowing the concrete implementation to vary at runtime.
-    pub async fn build_search_use_case_with_embed(
-        &self,
-    ) -> SearchUseCase<SqliteDocStore, SqliteVecStore, Arc<dyn polydocs_domain::Embedder>> {
-        let embedder: Arc<dyn polydocs_domain::Embedder> =
-            match CandleEmbedder::with_download(&mini_lm_model_directory()).await {
-                Ok(candle_embedder) => Arc::new(candle_embedder),
-                Err(error) => {
-                    tracing::warn!(
-                        "CandleEmbedder unavailable, falling back to FTS5-only: {error}"
-                    );
-                    Arc::new(NullEmbedder)
-                }
-            };
         let rrf = RrfParameters {
             alpha: self.config.search.rrf_alpha,
             beta: self.config.search.rrf_beta,
@@ -221,49 +239,55 @@ impl Infrastructure {
     }
 
     /// Construct `AddLibraryUseCase` (preset-driven).
-    pub fn build_add_library_use_case(
+    ///
+    /// Wired with the shared real embedder (`ensure_embedder`), so index-time
+    /// chunks are vectorized via Candle. `EmbedPort` is erased to
+    /// `Arc<dyn Embedder>`; the model-load fallback to `NullEmbedder` lives in
+    /// `ensure_embedder`, and the per-call embed fallback lives in the use
+    /// case (`embedding: None` on `embed_batch` failure).
+    pub async fn build_add_library_use_case(
         &self,
     ) -> AddLibraryUseCase<
         SqliteUnitOfWork,
         Git2Cloner,
         DefaultParserRegistry,
-        NullEmbedder,
+        Arc<dyn Embedder>,
         SqliteDocStore,
     > {
         AddLibraryUseCase::new(
             Arc::clone(&self.unit_of_work),
             Arc::clone(&self.cloner),
             Arc::clone(&self.parser_registry),
-            Arc::new(NullEmbedder),
+            Arc::new(self.ensure_embedder().await),
             Arc::clone(&self.doc_store),
             self.clone_root.clone(),
         )
     }
 
     /// Construct `AddLibraryManualUseCase` (URL-driven).
-    pub fn build_add_library_manual_use_case(
+    pub async fn build_add_library_manual_use_case(
         &self,
     ) -> AddLibraryManualUseCase<
         SqliteUnitOfWork,
         Git2Cloner,
         DefaultParserRegistry,
-        NullEmbedder,
+        Arc<dyn Embedder>,
         SqliteDocStore,
     > {
         AddLibraryManualUseCase::new(
             Arc::clone(&self.unit_of_work),
             Arc::clone(&self.cloner),
             Arc::clone(&self.parser_registry),
-            Arc::new(NullEmbedder),
+            Arc::new(self.ensure_embedder().await),
             Arc::clone(&self.doc_store),
             self.clone_root.clone(),
         )
     }
 
     /// Construct `EvalRetrievalUseCase` wired to the shared infrastructure.
-    pub fn build_eval_use_case(
+    pub async fn build_eval_use_case(
         &self,
-    ) -> EvalRetrievalUseCase<SqliteDocStore, SqliteVecStore, NullEmbedder> {
+    ) -> EvalRetrievalUseCase<SqliteDocStore, SqliteVecStore, Arc<dyn Embedder>> {
         let rrf = RrfParameters {
             alpha: self.config.search.rrf_alpha,
             beta: self.config.search.rrf_beta,
@@ -272,7 +296,7 @@ impl Infrastructure {
         EvalRetrievalUseCase::with_config(
             Arc::clone(&self.doc_store),
             Arc::clone(&self.vec_store),
-            Arc::new(NullEmbedder),
+            Arc::new(self.ensure_embedder().await),
             rrf,
             polydocs_domain::StalenessThresholds::new(
                 self.config.staleness.fresh_days,
@@ -284,20 +308,20 @@ impl Infrastructure {
     }
 
     /// Construct `SyncLibraryUseCase`.
-    pub fn build_sync_library_use_case(
+    pub async fn build_sync_library_use_case(
         &self,
     ) -> SyncLibraryUseCase<
         SqliteUnitOfWork,
         Git2Cloner,
         DefaultParserRegistry,
-        NullEmbedder,
+        Arc<dyn Embedder>,
         SqliteDocStore,
     > {
         SyncLibraryUseCase::new(
             Arc::clone(&self.unit_of_work),
             Arc::clone(&self.cloner),
             Arc::clone(&self.parser_registry),
-            Arc::new(NullEmbedder),
+            Arc::new(self.ensure_embedder().await),
             Arc::clone(&self.doc_store),
             self.clone_root.clone(),
         )
@@ -330,7 +354,7 @@ impl Infrastructure {
 /// Handle is always available.
 #[derive(Clone)]
 pub struct RealMcpBackend {
-    search_use_case: Arc<SearchUseCase<SqliteDocStore, SqliteVecStore, NullEmbedder>>,
+    search_use_case: Arc<SearchUseCase<SqliteDocStore, SqliteVecStore, Arc<dyn Embedder>>>,
     list_libraries_use_case: Arc<ListLibrariesUseCase<SqliteDocStore>>,
     read_document_use_case: Arc<ReadDocumentUseCase<SqliteDocStore>>,
 }

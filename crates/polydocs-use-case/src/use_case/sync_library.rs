@@ -534,12 +534,19 @@ async fn build_documents_with_embed(
     let embeddings = if chunk_contents.is_empty() {
         vec![]
     } else {
-        embedder
-            .embed_batch(&chunk_contents)
-            .await
-            .map_err(|error| SyncLibraryUseCaseError::Validation {
-                reason: format!("embedding failed: {error}"),
-            })?
+        // Soft fallback (LAYER 2): mirror add_library — a mid-sync embed
+        // failure degrades the library to FTS5-only (`embedding: None`) instead
+        // of aborting the whole multi-library sync. Catches ALL EmbedderError
+        // variants, not just Unavailable.
+        match embedder.embed_batch(&chunk_contents).await {
+            Ok(embeddings) => embeddings,
+            Err(error) => {
+                eprintln!(
+                    "warn: embedding unavailable, indexing without vectors (FTS5-only): {error}"
+                );
+                Vec::new()
+            }
+        }
     };
 
     let mut documents = Vec::new();
@@ -595,4 +602,159 @@ fn build_document_url(base_url: &BaseUrl, docs_path: &DocsPath, file_path: &Docs
     );
 
     Url::new(&full_url).unwrap_or_else(|_| Url::new(base_url.as_str()).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod build_documents_with_embed_tests {
+    use async_trait::async_trait;
+    use polydocs_domain::{
+        BaseUrl, Chunk, ChunkContent, DocsPath, Embedder, EmbedderError, Embedding,
+        LibraryIdentifier, Title,
+    };
+
+    use super::build_documents_with_embed;
+
+    /// Hand-rolled `Embedder` stub: no model, no download.
+    struct StubEmbedder {
+        outcome: StubOutcome,
+    }
+
+    enum StubOutcome {
+        Succeed,
+        Fail(EmbedderError),
+    }
+
+    #[async_trait]
+    impl Embedder for StubEmbedder {
+        async fn embed(&self, _text: &str) -> Result<Embedding, EmbedderError> {
+            match &self.outcome {
+                StubOutcome::Succeed => Ok(Embedding::new(vec![0.1; 384]).unwrap()),
+                StubOutcome::Fail(error) => Err(clone_error(error)),
+            }
+        }
+
+        async fn embed_batch<'a>(
+            &self,
+            texts: &[&'a str],
+        ) -> Result<Vec<Embedding>, EmbedderError> {
+            match &self.outcome {
+                StubOutcome::Succeed => Ok(texts
+                    .iter()
+                    .map(|_| Embedding::new(vec![0.1; 384]).unwrap())
+                    .collect()),
+                StubOutcome::Fail(error) => Err(clone_error(error)),
+            }
+        }
+    }
+
+    fn clone_error(error: &EmbedderError) -> EmbedderError {
+        match error {
+            EmbedderError::Unavailable => EmbedderError::Unavailable,
+            EmbedderError::InferenceFailed(reason) => {
+                EmbedderError::InferenceFailed(reason.clone())
+            }
+            EmbedderError::DownloadFailed(reason) => EmbedderError::DownloadFailed(reason.clone()),
+            EmbedderError::Timeout { seconds } => EmbedderError::Timeout { seconds: *seconds },
+            EmbedderError::ModelNotFound { path } => {
+                EmbedderError::ModelNotFound { path: path.clone() }
+            }
+        }
+    }
+
+    fn fixtures() -> (
+        Vec<(DocsPath, Vec<Chunk>)>,
+        LibraryIdentifier,
+        BaseUrl,
+        DocsPath,
+    ) {
+        let docs_path = DocsPath::new("docs").unwrap();
+        let file_path = DocsPath::new("docs/index.md").unwrap();
+        let chunks = vec![Chunk::new(
+            0,
+            ChunkContent::new("Only chunk content.").unwrap(),
+            1,
+            5,
+            Title::new("Only").unwrap(),
+            vec![],
+        )];
+        let chunks_per_file = vec![(file_path, chunks)];
+        let library_identifier = LibraryIdentifier::new("tokio").unwrap();
+        let base_url = BaseUrl::new("https://example.com/docs").unwrap();
+        (chunks_per_file, library_identifier, base_url, docs_path)
+    }
+
+    #[tokio::test]
+    async fn degrades_to_none_when_embedder_unavailable() {
+        let (chunks_per_file, library_identifier, base_url, docs_path) = fixtures();
+        let embedder = StubEmbedder {
+            outcome: StubOutcome::Fail(EmbedderError::Unavailable),
+        };
+
+        let documents = build_documents_with_embed(
+            &chunks_per_file,
+            &library_identifier,
+            &base_url,
+            &docs_path,
+            &embedder,
+        )
+        .await
+        .expect("Unavailable must soft-degrade, not abort the sync");
+
+        assert!(
+            documents
+                .iter()
+                .all(|document| document.embedding.is_none()),
+            "every Document must have embedding=None when the embedder is unavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn degrades_to_none_when_inference_fails() {
+        let (chunks_per_file, library_identifier, base_url, docs_path) = fixtures();
+        let embedder = StubEmbedder {
+            outcome: StubOutcome::Fail(EmbedderError::InferenceFailed("transient".to_string())),
+        };
+
+        let documents = build_documents_with_embed(
+            &chunks_per_file,
+            &library_identifier,
+            &base_url,
+            &docs_path,
+            &embedder,
+        )
+        .await
+        .expect("InferenceFailed must soft-degrade, not abort the sync");
+
+        assert!(
+            documents
+                .iter()
+                .all(|document| document.embedding.is_none()),
+            "every Document must have embedding=None when inference fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn writes_embeddings_when_embedder_works() {
+        let (chunks_per_file, library_identifier, base_url, docs_path) = fixtures();
+        let embedder = StubEmbedder {
+            outcome: StubOutcome::Succeed,
+        };
+
+        let documents = build_documents_with_embed(
+            &chunks_per_file,
+            &library_identifier,
+            &base_url,
+            &docs_path,
+            &embedder,
+        )
+        .await
+        .expect("happy path must succeed");
+
+        assert!(
+            documents
+                .iter()
+                .all(|document| document.embedding.is_some()),
+            "every Document must carry an embedding on the happy path"
+        );
+    }
 }

@@ -142,11 +142,13 @@ where
     ///
     /// 1. `DocStoreError::Fts5SyntaxError` → tokenise query and retry with
     ///    `SearchMode::Keyword`.
-    /// 2. `EmbedderError::Unavailable` (surfaced as `HybridSearchError::Embedder`)
+    /// 2. Any `EmbedderError` (surfaced as `HybridSearchError::Embedder`)
     ///    → `HybridSearchService::hybrid()` already falls back to FTS5-only
-    ///    (the vector results are `unwrap_or_default()`), so this is already
-    ///    handled inside the service for the *hybrid* mode.  For *semantic* mode
-    ///    we explicitly retry as keyword.
+    ///    (the vector results are `unwrap_or_default()`), so hybrid mode is
+    ///    handled inside the service.  For *semantic* mode we explicitly retry
+    ///    as keyword so that a loaded-but-failing model (InferenceFailed /
+    ///    Timeout / DownloadFailed / ModelNotFound), not just `Unavailable`,
+    ///    degrades gracefully instead of hard-erroring the query.
     async fn run_search(
         &self,
         query: &str,
@@ -168,8 +170,12 @@ where
                     .map_err(SearchUseCaseError::Search)
             }
 
-            // Embedder unavailable for *semantic* mode — degrade to keyword.
-            Err(HybridSearchError::Embedder(polydocs_domain::EmbedderError::Unavailable)) => self
+            // Any embedder failure for *semantic* mode — degrade to keyword
+            // rather than surfacing the error. Wiring the real CandleEmbedder
+            // means a loaded-but-failing model can now return InferenceFailed /
+            // Timeout / DownloadFailed / ModelNotFound, not only Unavailable;
+            // all of them must fall back to FTS5-only.
+            Err(HybridSearchError::Embedder(_)) => self
                 .hybrid_search
                 .search(query, library, limit, SearchMode::Keyword)
                 .await
@@ -535,6 +541,41 @@ mod integration_tests {
         };
 
         // Must return Ok even though the embedder is unavailable.
+        let output = use_case.execute(input).await.unwrap();
+        assert_eq!(output.results.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn embedder_inference_failure_falls_back_to_keyword() {
+        let doc_id = DocumentIdentifier::from(4);
+        let doc = make_document(doc_id, "clap");
+
+        let mut doc_store = MockDocStore::new();
+        doc_store
+            .expect_fts5_search()
+            .returning(move |_, _, _| Ok(vec![(doc_id, 0.5)]));
+        doc_store
+            .expect_fetch_documents()
+            .returning(move |_| Ok(vec![doc.clone()]));
+
+        let mut vector_store = MockVectorStore::new();
+        vector_store.expect_search().times(0);
+
+        let mut embedder = MockEmbedder::new();
+        embedder
+            .expect_embed()
+            .returning(|_| Err(EmbedderError::InferenceFailed("model crashed".to_string())));
+
+        let use_case = make_use_case(doc_store, vector_store, embedder);
+        let input = SearchInput {
+            query: "argument parser".to_string(),
+            library: None,
+            limit: None,
+            mode: Some(SearchModeDto::Semantic),
+        };
+
+        // A loaded-but-failing model (InferenceFailed, not just Unavailable)
+        // must still degrade to keyword and return Ok rather than erroring.
         let output = use_case.execute(input).await.unwrap();
         assert_eq!(output.results.len(), 1);
     }

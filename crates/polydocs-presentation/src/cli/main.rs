@@ -526,7 +526,7 @@ async fn run_add(
 
     if let Some(preset_name) = preset {
         // Preset-driven mode.
-        let use_case = infra.build_add_library_use_case();
+        let use_case = infra.build_add_library_use_case().await;
         let input = AddLibraryInput {
             library_identifier: Some(library.clone()),
             preset_name: Some(preset_name),
@@ -575,7 +575,7 @@ async fn run_add(
     } else {
         // URL-driven (manual) mode.
         let repo_url = repo.unwrap();
-        let use_case = infra.build_add_library_manual_use_case();
+        let use_case = infra.build_add_library_manual_use_case().await;
         let input = AddLibraryInput {
             library_identifier: Some(library.clone()),
             preset_name: None,
@@ -927,7 +927,7 @@ async fn run_eval(
         return 1;
     };
 
-    let use_case = infra.build_eval_use_case();
+    let use_case = infra.build_eval_use_case().await;
     let input = polydocs_use_case::dto::EvalRetrievalInput {
         library_name: library.clone(),
         questions_path,
@@ -1116,7 +1116,7 @@ async fn execute_sync_once(
     force: bool,
     no_embed: bool,
 ) -> Result<(), SyncLibraryUseCaseError> {
-    let use_case = infra.build_sync_library_use_case();
+    let use_case = infra.build_sync_library_use_case().await;
     let input = SyncLibraryInput {
         library_name: library,
         force,
