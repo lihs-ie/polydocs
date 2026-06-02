@@ -66,6 +66,15 @@ impl DocStore for FakeDocStore {
         Ok(Vec::new())
     }
 
+    async fn get_document_by_coords(
+        &self,
+        _library: &LibraryIdentifier,
+        _path: &DocsPath,
+        _chunk_index: u32,
+    ) -> Result<Option<DocumentIdentifier>, DocStoreError> {
+        Ok(None)
+    }
+
     async fn delete_by_path(
         &self,
         _library: &LibraryIdentifier,

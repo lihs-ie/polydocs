@@ -211,6 +211,26 @@ impl DocStore for SqliteDocStore {
         Ok(fetched)
     }
 
+    async fn get_document_by_coords(
+        &self,
+        library: &LibraryIdentifier,
+        path: &DocsPath,
+        chunk_index: u32,
+    ) -> Result<Option<DocumentIdentifier>, DocStoreError> {
+        let _transaction_guard = self.transaction_guard().await;
+        let conn = self.connection.lock().await;
+        let identifier = conn
+            .query_row(
+                "SELECT id FROM documents
+                 WHERE library = ?1 AND path = ?2 AND chunk_index = ?3",
+                params![library.as_str(), path.as_str(), i64::from(chunk_index)],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|err| map_sqlite_error(err, None))?;
+        Ok(identifier.map(DocumentIdentifier::from))
+    }
+
     async fn delete_by_path(
         &self,
         library: &LibraryIdentifier,

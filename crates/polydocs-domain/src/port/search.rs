@@ -71,6 +71,21 @@ pub trait DocStore: Send + Sync {
         documents: &[DocumentIdentifier],
     ) -> Result<Vec<Document>, DocStoreError>;
 
+    /// Resolves the `uq_documents_chunk UNIQUE (library, path, chunk_index)`
+    /// logical key to the numeric [`DocumentIdentifier`].
+    ///
+    /// Returns `Ok(None)` when no chunk exists for the given coordinates
+    /// (this is the absence-of-row case, not an error). The `uq_documents_chunk`
+    /// uniqueness constraint guarantees at most one matching row, so this is an
+    /// index seek that backs the MCP `read` tool's `(library, path[, chunk_index])`
+    /// selector.
+    async fn get_document_by_coords(
+        &self,
+        library: &LibraryIdentifier,
+        path: &DocsPath,
+        chunk_index: u32,
+    ) -> Result<Option<DocumentIdentifier>, DocStoreError>;
+
     async fn delete_by_path(
         &self,
         library: &LibraryIdentifier,

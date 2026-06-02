@@ -171,11 +171,16 @@ fn chunk_result_schema() -> Value {
     json!({
         "type": "object",
         "required": [
-            "library", "path", "chunk_index", "title", "url", "content",
+            "doc_id", "library", "path", "chunk_index", "title", "url", "content",
             "last_updated", "age_days", "staleness_band", "is_latest",
             "commits_behind", "score"
         ],
         "properties": {
+            "doc_id": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Numeric document id; pass to the read tool."
+            },
             "library": { "type": "string" },
             "path": { "type": "string" },
             "chunk_index": { "type": "integer", "minimum": 0 },

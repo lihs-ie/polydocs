@@ -402,6 +402,7 @@ impl McpBackend for RealMcpBackend {
                     &result.content,
                 );
                 json!({
+                    "doc_id": result.doc_id,
                     "library": result.library,
                     "path": result.path,
                     "chunk_index": result.chunk_index,

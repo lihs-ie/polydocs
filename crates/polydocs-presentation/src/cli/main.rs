@@ -810,6 +810,7 @@ async fn run_search(
                         result.path,
                         result.chunk_index
                     );
+                    println!("    DocId: {}", result.doc_id);
                     println!("    Title: {}", result.title);
                     println!("    URL:   {}", result.url);
                     println!(

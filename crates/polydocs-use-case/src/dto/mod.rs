@@ -30,6 +30,9 @@ pub struct SearchOutput {
 
 #[derive(Debug, Serialize)]
 pub struct SearchResultItem {
+    /// Numeric document id (`documents.id`); pass to the read tool to fetch the
+    /// full chunk.
+    pub doc_id: i64,
     pub library: String,
     pub path: String,
     pub chunk_index: u32,
@@ -320,7 +323,9 @@ pub struct ReadDocumentInput {
     pub library: Option<String>,
     /// Alternative lookup: relative file path.
     pub path: Option<String>,
-    /// Alternative lookup: chunk index within the file.
+    /// Alternative lookup: chunk index within the file. Optional in the
+    /// `(library, path)` lookup; defaults to `0` (the first chunk of the file)
+    /// when omitted.
     pub chunk_index: Option<u32>,
 }
 

@@ -361,3 +361,59 @@ async fn blame_cache_methods_round_trip_and_gc_old_commits() {
             .is_some()
     );
 }
+
+#[tokio::test]
+async fn get_document_by_coords_resolves_existing_and_misses() {
+    let (_dir, store) = store();
+    store.upsert_library(&library("nextjs")).await.unwrap();
+
+    let identifier = store
+        .upsert_document(&document(
+            "nextjs",
+            "docs/routing.md",
+            2,
+            "routing chunk two",
+        ))
+        .await
+        .unwrap();
+
+    // Exact (library, path, chunk_index) coordinates resolve via the
+    // uq_documents_chunk unique-index seek.
+    assert_eq!(
+        store
+            .get_document_by_coords(
+                &LibraryIdentifier::new("nextjs").unwrap(),
+                &DocsPath::new("docs/routing.md").unwrap(),
+                2,
+            )
+            .await
+            .unwrap(),
+        Some(identifier)
+    );
+
+    // A non-existent chunk_index for an existing path is an absence, not an error.
+    assert_eq!(
+        store
+            .get_document_by_coords(
+                &LibraryIdentifier::new("nextjs").unwrap(),
+                &DocsPath::new("docs/routing.md").unwrap(),
+                99,
+            )
+            .await
+            .unwrap(),
+        None
+    );
+
+    // A non-existent path returns None as well.
+    assert_eq!(
+        store
+            .get_document_by_coords(
+                &LibraryIdentifier::new("nextjs").unwrap(),
+                &DocsPath::new("docs/does-not-exist.md").unwrap(),
+                0,
+            )
+            .await
+            .unwrap(),
+        None
+    );
+}

@@ -40,6 +40,15 @@ impl DocStore for FakeDocStore {
         unimplemented!()
     }
 
+    async fn get_document_by_coords(
+        &self,
+        _: &LibraryIdentifier,
+        _: &DocsPath,
+        _: u32,
+    ) -> Result<Option<DocumentIdentifier>, DocStoreError> {
+        unimplemented!()
+    }
+
     async fn delete_by_path(
         &self,
         _: &LibraryIdentifier,

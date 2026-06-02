@@ -87,6 +87,25 @@ fn read_and_list_schemas_are_token_conscious() {
 }
 
 #[test]
+fn search_output_schema_advertises_doc_id() {
+    let search = tool_definitions()
+        .into_iter()
+        .find(|tool| tool["name"] == TOOL_SEARCH)
+        .expect("search tool");
+    let chunk_result = &search["outputSchema"]["properties"]["results"]["items"];
+
+    let required = chunk_result["required"]
+        .as_array()
+        .expect("chunk_result required array");
+    assert!(
+        required.contains(&json!("doc_id")),
+        "doc_id must be a required field of the search chunk_result schema"
+    );
+    assert_eq!(chunk_result["properties"]["doc_id"]["type"], "integer");
+    assert_eq!(chunk_result["properties"]["doc_id"]["minimum"], 1);
+}
+
+#[test]
 fn stale_chunks_render_warning_without_expanding_tool_count() {
     let rendered = render_chunk_content("2026-01-01", 147, "stale", "body");
 

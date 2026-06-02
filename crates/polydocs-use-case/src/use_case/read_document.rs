@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use polydocs_domain::{
-    DocStore, DocumentIdentifier, StalenessBand, StalenessCalculator, StalenessThresholds,
+    DocStore, DocsPath, DocumentIdentifier, LibraryIdentifier, StalenessBand, StalenessCalculator,
+    StalenessThresholds,
 };
 
 use crate::dto::{ReadDocumentInput, ReadDocumentOutput};
@@ -14,8 +15,10 @@ use crate::error::ReadDocumentUseCaseError;
 ///
 /// The caller may supply either:
 /// - `doc_id` — the numeric primary key from the `documents` table.
-/// - `(library, path, chunk_index)` — a logical triple that uniquely
-///   identifies a chunk within a library.
+/// - `(library, path)` — a logical key that identifies a file within a
+///   library. `chunk_index` is optional and defaults to `0` (the first chunk
+///   of the file) when omitted, matching the MCP `read` `inputSchema` which
+///   requires only `library + path`.
 ///
 /// At least one of the two lookup strategies must be provided;
 /// `InvalidInput` is returned otherwise.
@@ -53,7 +56,7 @@ where
         &self,
         input: ReadDocumentInput,
     ) -> Result<ReadDocumentOutput, ReadDocumentUseCaseError> {
-        let document_identifier = self.resolve_identifier(&input)?;
+        let document_identifier = self.resolve_identifier(&input).await?;
 
         let mut documents = self
             .doc_store
@@ -92,7 +95,7 @@ where
 
     // ── Identifier resolution ─────────────────────────────────────────────
 
-    fn resolve_identifier(
+    async fn resolve_identifier(
         &self,
         input: &ReadDocumentInput,
     ) -> Result<DocumentIdentifier, ReadDocumentUseCaseError> {
@@ -106,23 +109,30 @@ where
             return Ok(DocumentIdentifier::from(raw_id));
         }
 
-        // Strategy 2: (library, path, chunk_index) — require all three fields.
-        match (&input.library, &input.path, input.chunk_index) {
-            (Some(_library), Some(_path), Some(_chunk_index)) => {
-                // The DocStore does not yet expose a
-                // `get_document_by_coords(library, path, chunk_index)` method.
-                // In v1 we require `doc_id` for precise lookup; the triple
-                // strategy is a convenience wrapper that is wired here for
-                // future extension.
-                Err(ReadDocumentUseCaseError::InvalidInput {
-                    reason: "lookup by (library, path, chunk_index) is not yet supported \
-                              in v1; supply doc_id instead"
-                        .to_string(),
-                })
+        // Strategy 2: (library, path) logical key; chunk_index defaults to 0
+        // (the first chunk of the file) when omitted, matching the MCP `read`
+        // inputSchema which requires only `library + path`.
+        match (&input.library, &input.path) {
+            (Some(library_name), Some(path_str)) => {
+                let library_identifier = LibraryIdentifier::new(library_name).map_err(|error| {
+                    ReadDocumentUseCaseError::InvalidInput {
+                        reason: error.to_string(),
+                    }
+                })?;
+                let docs_path = DocsPath::new(path_str).map_err(|error| {
+                    ReadDocumentUseCaseError::InvalidInput {
+                        reason: error.to_string(),
+                    }
+                })?;
+                let chunk_index = input.chunk_index.unwrap_or(0);
+
+                self.doc_store
+                    .get_document_by_coords(&library_identifier, &docs_path, chunk_index)
+                    .await?
+                    .ok_or(ReadDocumentUseCaseError::NotFound { doc_id: None })
             }
             _ => Err(ReadDocumentUseCaseError::InvalidInput {
-                reason: "either doc_id or (library, path, chunk_index) must be provided"
-                    .to_string(),
+                reason: "either doc_id or (library, path) must be provided".to_string(),
             }),
         }
     }
@@ -216,6 +226,88 @@ mod tests {
             result,
             Err(ReadDocumentUseCaseError::NotFound { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn resolves_by_library_path_chunk_index() {
+        let doc_id = DocumentIdentifier::from(7);
+        let doc = make_document(doc_id, "tokio");
+
+        let mut doc_store = MockDocStore::new();
+        doc_store
+            .expect_get_document_by_coords()
+            .withf(|library, path, chunk_index| {
+                library.as_str() == "tokio" && path.as_str() == "docs/guide.md" && *chunk_index == 0
+            })
+            .returning(|_, _, _| Ok(Some(DocumentIdentifier::from(7))));
+        doc_store
+            .expect_fetch_documents()
+            .returning(move |_| Ok(vec![doc.clone()]));
+
+        let use_case = ReadDocumentUseCase::new(Arc::new(doc_store));
+        let output = use_case
+            .execute(ReadDocumentInput {
+                doc_id: None,
+                library: Some("tokio".to_string()),
+                path: Some("docs/guide.md".to_string()),
+                chunk_index: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(output.library, "tokio");
+        assert_eq!(output.chunk_index, 0);
+    }
+
+    #[tokio::test]
+    async fn library_path_miss_is_not_found() {
+        let mut doc_store = MockDocStore::new();
+        doc_store
+            .expect_get_document_by_coords()
+            .returning(|_, _, _| Ok(None));
+
+        let use_case = ReadDocumentUseCase::new(Arc::new(doc_store));
+        let result = use_case
+            .execute(ReadDocumentInput {
+                doc_id: None,
+                library: Some("tokio".to_string()),
+                path: Some("docs/missing.md".to_string()),
+                chunk_index: None,
+            })
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(ReadDocumentUseCaseError::NotFound { doc_id: None })
+        ));
+    }
+
+    #[tokio::test]
+    async fn explicit_chunk_index_is_forwarded() {
+        let doc_id = DocumentIdentifier::from(7);
+        let doc = make_document(doc_id, "tokio");
+
+        let mut doc_store = MockDocStore::new();
+        doc_store
+            .expect_get_document_by_coords()
+            .withf(|_, _, chunk_index| *chunk_index == 3)
+            .returning(|_, _, _| Ok(Some(DocumentIdentifier::from(7))));
+        doc_store
+            .expect_fetch_documents()
+            .returning(move |_| Ok(vec![doc.clone()]));
+
+        let use_case = ReadDocumentUseCase::new(Arc::new(doc_store));
+        let output = use_case
+            .execute(ReadDocumentInput {
+                doc_id: None,
+                library: Some("tokio".to_string()),
+                path: Some("docs/guide.md".to_string()),
+                chunk_index: Some(3),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(output.library, "tokio");
     }
 
     #[tokio::test]

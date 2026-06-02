@@ -227,6 +227,7 @@ fn build_result_item(
     let content = format!("{}\n{}{}", header, document.content.as_str(), warning);
 
     SearchResultItem {
+        doc_id: document.identifier.as_i64(),
         library: document.library.as_str().to_string(),
         path: document.path.as_str().to_string(),
         chunk_index: document.chunk_index,
@@ -417,6 +418,7 @@ mod integration_tests {
         assert_eq!(output.results.len(), 1);
 
         let item = &output.results[0];
+        assert_eq!(item.doc_id, 1);
         assert!(item.content.starts_with("[updated:"));
         assert_eq!(item.staleness_band, "fresh");
         assert_eq!(item.function_signatures, vec!["fn foo()"]);

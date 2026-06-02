@@ -68,6 +68,17 @@ where
         self.as_ref().fetch_documents(documents).await
     }
 
+    async fn get_document_by_coords(
+        &self,
+        library: &LibraryIdentifier,
+        path: &DocsPath,
+        chunk_index: u32,
+    ) -> Result<Option<DocumentIdentifier>, DocStoreError> {
+        self.as_ref()
+            .get_document_by_coords(library, path, chunk_index)
+            .await
+    }
+
     async fn delete_by_path(
         &self,
         library: &LibraryIdentifier,
