@@ -1,0 +1,9 @@
+identifier: axum
+name: "axum"
+repo: "https://github.com/tokio-rs/axum"
+branch: "main"
+docs_path: "axum/src"
+base_url: "https://docs.rs/axum/latest/axum"
+extensions:
+  - md
+  - rs

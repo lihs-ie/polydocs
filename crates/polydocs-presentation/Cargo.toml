@@ -14,13 +14,21 @@ polydocs-domain         = { path = "../polydocs-domain" }
 polydocs-use-case       = { path = "../polydocs-use-case" }
 polydocs-infrastructure = { path = "../polydocs-infrastructure" }
 
-clap  = { workspace = true }
-rmcp  = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
+async-trait = { workspace = true }
+clap      = { workspace = true }
+rmcp      = { workspace = true }
+tokio     = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
 
-thiserror = { workspace = true }
-serde     = { workspace = true }
+thiserror  = { workspace = true }
+serde      = { workspace = true }
 serde_json = { workspace = true }
+
+keyring   = { workspace = true }
+rpassword = { workspace = true }
+tracing             = { workspace = true }
+tracing-subscriber  = { workspace = true }
+toml                = { workspace = true }
+rusqlite            = { workspace = true }
 
 [[bin]]
 name = "polydocs"

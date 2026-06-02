@@ -61,7 +61,7 @@ fn document_new_keeps_entity_references_and_metadata() {
     let signatures = vec![FunctionSignature::new("fn search(query: &str)").unwrap()];
 
     let document = Document::new(
-        DocumentIdentifier::new(42).unwrap(),
+        DocumentIdentifier::from(42),
         library.clone(),
         DocsPath::new("src/search.md").unwrap(),
         3,

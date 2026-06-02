@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use polydocs_domain::{
     BlameEntry, CommitSha, DocStore, DocStoreError, DocsPath, Document, DocumentIdentifier,
     Embedder, EmbedderError, Embedding, HybridSearchService, Library, LibraryIdentifier,
-    RrfParameters, SearchMode, VectorStore, VectorStoreError,
+    MetricsSummary, RrfParameters, SearchMode, VectorStore, VectorStoreError,
 };
 use proptest::prelude::*;
 
@@ -85,6 +85,25 @@ impl DocStore for FakeDocStore {
     ) -> Result<u64, DocStoreError> {
         unimplemented!()
     }
+
+    async fn count_documents_by_library(
+        &self,
+        _library: &LibraryIdentifier,
+    ) -> Result<u64, DocStoreError> {
+        Ok(0)
+    }
+
+    async fn get_metrics_summary(
+        &self,
+        _window_hours: u32,
+    ) -> Result<MetricsSummary, DocStoreError> {
+        Ok(MetricsSummary {
+            search_count: 0,
+            avg_latency_ms: 0.0,
+            p95_latency_ms: 0.0,
+            index_error_count: 0,
+        })
+    }
 }
 
 #[derive(Clone, Default)]
@@ -153,7 +172,7 @@ fn service(
 }
 
 fn document(value: i64) -> DocumentIdentifier {
-    DocumentIdentifier::new(value).unwrap()
+    DocumentIdentifier::from(value)
 }
 
 #[tokio::test]

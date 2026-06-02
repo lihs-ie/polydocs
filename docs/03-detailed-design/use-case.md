@@ -299,6 +299,9 @@ pub struct SearchResultItem {
 
 #[derive(Debug, Deserialize)]
 pub struct AddLibraryInput {
+    /// CLI `<library>` 引数から受け取るライブラリ識別子。
+    /// 省略した場合は preset_name を使用する。
+    pub library_identifier: Option<String>,
     /// preset 名 OR --url 指定時は None
     pub preset_name: Option<String>,
     /// 手動指定リポジトリ URL (preset 未使用時に必須)

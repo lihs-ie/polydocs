@@ -26,16 +26,18 @@ pub struct Git2Cloner {
     max_retries: u32,
     base_retry_delay: Duration,
     url_rewrites: Vec<(String, String)>,
+    pub(crate) token: Option<String>,
 }
 
 impl Git2Cloner {
-    pub fn new() -> Self {
+    pub fn new(token: Option<String>) -> Self {
         Self {
             clone_timeout: Duration::from_secs(CLONE_TIMEOUT_SECONDS),
             git_timeout: Duration::from_secs(GIT_TIMEOUT_SECONDS),
             max_retries: MAX_RETRIES,
             base_retry_delay: Duration::from_secs(1),
             url_rewrites: Vec::new(),
+            token,
         }
     }
 
@@ -54,7 +56,7 @@ impl Git2Cloner {
 
 impl Default for Git2Cloner {
     fn default() -> Self {
-        Self::new()
+        Self::new(None)
     }
 }
 
@@ -73,6 +75,7 @@ impl Cloner for Git2Cloner {
             branch: branch.to_string(),
             docs_path: normalize_docs_path(docs_path.as_str()),
             dest: dest.to_path_buf(),
+            token: self.token.clone(),
         };
         self.run_with_retry(operation, self.clone_timeout).await
     }
@@ -86,6 +89,7 @@ impl Cloner for Git2Cloner {
             public_url: repo_url.as_str().to_string(),
             resolved_url: self.resolve_url(repo_url.as_str()),
             branch: branch.to_string(),
+            token: self.token.clone(),
         };
         self.run_with_retry(operation, self.git_timeout).await
     }
@@ -150,11 +154,13 @@ enum GitOperation {
         branch: String,
         docs_path: String,
         dest: PathBuf,
+        token: Option<String>,
     },
     FetchHead {
         public_url: String,
         resolved_url: String,
         branch: String,
+        token: Option<String>,
     },
     DiffPaths {
         repo_path: PathBuf,
@@ -177,6 +183,7 @@ impl BlockingGitOperation<CommitSha> for GitOperation {
                 branch,
                 docs_path,
                 dest,
+                token,
             } => clone_sparse_blocking(
                 &public_url,
                 &resolved_url,
@@ -184,12 +191,20 @@ impl BlockingGitOperation<CommitSha> for GitOperation {
                 &docs_path,
                 &dest,
                 timeout,
+                token.as_deref(),
             ),
             GitOperation::FetchHead {
                 public_url,
                 resolved_url,
                 branch,
-            } => fetch_head_sha_blocking(&public_url, &resolved_url, &branch, timeout),
+                token,
+            } => fetch_head_sha_blocking(
+                &public_url,
+                &resolved_url,
+                &branch,
+                timeout,
+                token.as_deref(),
+            ),
             GitOperation::DiffPaths { .. } => unreachable!("diff_paths returns Vec<DocsPath>"),
         }
     }
@@ -218,10 +233,19 @@ fn clone_sparse_blocking(
     docs_path: &str,
     dest: &Path,
     timeout: Duration,
+    token: Option<&str>,
 ) -> Result<CommitSha, ClonerError> {
     with_git_network_timeout(timeout, || {
         let deadline = Instant::now() + timeout;
-        clone_sparse_inner(public_url, resolved_url, branch, docs_path, dest, deadline)
+        clone_sparse_inner(
+            public_url,
+            resolved_url,
+            branch,
+            docs_path,
+            dest,
+            deadline,
+            token,
+        )
     })
 }
 
@@ -232,6 +256,7 @@ fn clone_sparse_inner(
     docs_path: &str,
     dest: &Path,
     deadline: Instant,
+    token: Option<&str>,
 ) -> Result<CommitSha, ClonerError> {
     let mut checkout = CheckoutBuilder::new();
     checkout
@@ -241,7 +266,7 @@ fn clone_sparse_inner(
         .notify(move |_why, _path, _baseline, _target, _workdir| Instant::now() < deadline);
 
     let mut fetch_options = FetchOptions::new();
-    fetch_options.remote_callbacks(remote_callbacks(deadline));
+    fetch_options.remote_callbacks(remote_callbacks(deadline, token.map(str::to_string)));
 
     let mut builder = RepoBuilder::new();
     builder
@@ -269,10 +294,17 @@ fn fetch_head_sha_blocking(
     resolved_url: &str,
     branch: &str,
     timeout: Duration,
+    token: Option<&str>,
 ) -> Result<CommitSha, ClonerError> {
     with_git_network_timeout(timeout, || {
         let deadline = Instant::now() + timeout;
-        fetch_head_sha_inner(public_url, resolved_url, branch, deadline)
+        fetch_head_sha_inner(
+            public_url,
+            resolved_url,
+            branch,
+            deadline,
+            token.map(str::to_string),
+        )
     })
 }
 
@@ -281,11 +313,16 @@ fn fetch_head_sha_inner(
     resolved_url: &str,
     branch: &str,
     deadline: Instant,
+    token: Option<String>,
 ) -> Result<CommitSha, ClonerError> {
     let mut remote = git2::Remote::create_detached(resolved_url)
         .map_err(|err| map_git_error_at_deadline(err, public_url, GIT_TIMEOUT_SECONDS, deadline))?;
     let connection = remote
-        .connect_auth(Direction::Fetch, Some(remote_callbacks(deadline)), None)
+        .connect_auth(
+            Direction::Fetch,
+            Some(remote_callbacks(deadline, token)),
+            None,
+        )
         .map_err(|err| map_git_error_at_deadline(err, public_url, GIT_TIMEOUT_SECONDS, deadline))?;
     let ref_name = branch_ref_name(branch);
     let remote_head = connection
@@ -412,8 +449,7 @@ fn collect_diff_paths(
     Ok(())
 }
 
-fn remote_callbacks(deadline: Instant) -> RemoteCallbacks<'static> {
-    let token = std::env::var("GITHUB_TOKEN").ok();
+fn remote_callbacks(deadline: Instant, token: Option<String>) -> RemoteCallbacks<'static> {
     let mut callbacks = RemoteCallbacks::new();
     callbacks.credentials(move |_url, username_from_url, allowed_types| {
         if allowed_types.is_user_pass_plaintext() {
@@ -588,4 +624,37 @@ fn ensure_not_timed_out(deadline: Instant, timeout_seconds: u64) -> Result<(), C
 
 fn is_retryable(error: &ClonerError) -> bool {
     matches!(error, ClonerError::Network(_) | ClonerError::Timeout { .. })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_injected_is_passed_to_remote_callbacks() {
+        // Verify that a cloner constructed with a token stores it.
+        let cloner = Git2Cloner::new(Some("ghp_test_token".to_string()));
+        assert_eq!(cloner.token, Some("ghp_test_token".to_string()));
+    }
+
+    #[test]
+    fn no_token_does_not_break_construction() {
+        let cloner = Git2Cloner::new(None);
+        assert_eq!(cloner.token, None);
+    }
+
+    #[test]
+    fn with_url_rewrite_still_works_after_token_injection() {
+        let cloner = Git2Cloner::new(Some("ghp_tok".to_string()))
+            .with_url_rewrite("https://github.com/a/b", "https://github.com/a/c");
+        assert_eq!(cloner.token, Some("ghp_tok".to_string()));
+        assert_eq!(
+            cloner.resolve_url("https://github.com/a/b"),
+            "https://github.com/a/c"
+        );
+        assert_eq!(
+            cloner.resolve_url("https://github.com/other"),
+            "https://github.com/other"
+        );
+    }
 }

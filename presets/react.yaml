@@ -1,0 +1,9 @@
+identifier: react
+name: "React"
+repo: "https://github.com/reactjs/react.dev"
+branch: "main"
+docs_path: "src/content"
+base_url: "https://react.dev/reference"
+extensions:
+  - md
+  - mdx

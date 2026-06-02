@@ -56,7 +56,7 @@ impl GitFixture {
     }
 
     fn cloner(&self) -> Git2Cloner {
-        Git2Cloner::new().with_url_rewrite(
+        Git2Cloner::new(None).with_url_rewrite(
             self.public_url.as_str(),
             self.remote_path.to_str().expect("remote path"),
         )

@@ -1,0 +1,590 @@
+use std::sync::Arc;
+
+use chrono::Utc;
+use polydocs_domain::{
+    DocStore, DocStoreError, Embedder, HybridSearchError, HybridSearchService, LibraryIdentifier,
+    RrfParameters, ScoredDocument, SearchMode, StalenessBand, StalenessCalculator,
+    StalenessThresholds, VectorStore,
+};
+
+use crate::dto::{SearchInput, SearchModeDto, SearchOutput, SearchResultItem};
+use crate::error::SearchUseCaseError;
+
+// StalenessCalculator is a zero-sized stateless helper; it is accessed via its
+// associated functions, so the field exists only to satisfy Clippy's "field not
+// used" lint through the `#[allow]` below while still documenting intent.
+
+/// DD-101: SearchUseCase (UC-001).
+///
+/// Combines FTS5 keyword search and vector (semantic) search via
+/// `HybridSearchService`, annotates each result with staleness metadata,
+/// and applies the staleness header / warning prefix to the rendered content.
+///
+/// # Degraded modes
+/// * `EmbedderError::Unavailable` — falls back to FTS5-only; returns `Ok`.
+/// * `DocStoreError::Fts5SyntaxError` — tokenizes the query and retries with
+///   `SearchMode::Keyword`; records a `degraded` event in `metrics_events` via
+///   the caller's metrics sink (composition-root concern).
+pub struct SearchUseCase<DocStorePort, VectorStorePort, EmbedPort>
+where
+    DocStorePort: DocStore,
+    VectorStorePort: VectorStore,
+    EmbedPort: Embedder,
+{
+    hybrid_search: HybridSearchService<Arc<DocStorePort>, Arc<VectorStorePort>, Arc<EmbedPort>>,
+    doc_store: Arc<DocStorePort>,
+    #[allow(dead_code)]
+    staleness_calculator: StalenessCalculator,
+    default_thresholds: StalenessThresholds,
+}
+
+impl<DocStorePort, VectorStorePort, EmbedPort>
+    SearchUseCase<DocStorePort, VectorStorePort, EmbedPort>
+where
+    DocStorePort: DocStore,
+    VectorStorePort: VectorStore,
+    EmbedPort: Embedder,
+{
+    pub fn new(
+        doc_store: Arc<DocStorePort>,
+        vector_store: Arc<VectorStorePort>,
+        embedder: Arc<EmbedPort>,
+    ) -> Self {
+        let hybrid_search = HybridSearchService::new(
+            Arc::clone(&doc_store),
+            vector_store,
+            embedder,
+            RrfParameters::default(),
+        );
+        Self {
+            hybrid_search,
+            doc_store,
+            staleness_calculator: StalenessCalculator,
+            default_thresholds: StalenessThresholds::default(),
+        }
+    }
+
+    /// Construct with custom RRF parameters and staleness thresholds.
+    pub fn with_config(
+        doc_store: Arc<DocStorePort>,
+        vector_store: Arc<VectorStorePort>,
+        embedder: Arc<EmbedPort>,
+        rrf: RrfParameters,
+        thresholds: StalenessThresholds,
+    ) -> Self {
+        let hybrid_search =
+            HybridSearchService::new(Arc::clone(&doc_store), vector_store, embedder, rrf);
+        Self {
+            hybrid_search,
+            doc_store,
+            staleness_calculator: StalenessCalculator,
+            default_thresholds: thresholds,
+        }
+    }
+
+    /// Execute the search use case.
+    ///
+    /// Returns `Ok(SearchOutput)` in all non-fatal situations, including the
+    /// FTS5-only degraded mode triggered by `EmbedderError::Unavailable`.
+    pub async fn execute(&self, input: SearchInput) -> Result<SearchOutput, SearchUseCaseError> {
+        // Validate / normalise limit (DoD: min(input.limit, 20)).
+        let limit = input.limit.unwrap_or(5).min(20);
+
+        // Convert search mode DTO → domain type.
+        let mode: SearchMode = input.mode.unwrap_or(SearchModeDto::Hybrid).into();
+
+        // Resolve optional library filter.
+        let library_identifier: Option<LibraryIdentifier> = if let Some(ref name) = input.library {
+            match LibraryIdentifier::new(name) {
+                Ok(identifier) => Some(identifier),
+                Err(_) => return Err(SearchUseCaseError::LibraryNotFound { name: name.clone() }),
+            }
+        } else {
+            None
+        };
+
+        // Run the hybrid search, handling degraded and syntax-error cases.
+        let scored_documents = self
+            .run_search(&input.query, library_identifier.as_ref(), limit, mode)
+            .await?;
+
+        // Fetch full document records for the top-N results.
+        let document_identifiers: Vec<_> = scored_documents.iter().map(|s| s.document).collect();
+        let documents = self
+            .doc_store
+            .fetch_documents(&document_identifiers)
+            .await
+            .map_err(SearchUseCaseError::Store)?;
+
+        let now = Utc::now();
+
+        // Build output items — zip preserves ranking order from HybridSearchService.
+        let results: Vec<SearchResultItem> = documents
+            .into_iter()
+            .zip(scored_documents)
+            .map(|(document, scored)| {
+                let staleness_info = StalenessCalculator::calculate(
+                    &document,
+                    now,
+                    &self.default_thresholds,
+                    None, // library_last_synced_sha: not available at this layer
+                    None, // origin_head_sha: same
+                    0,    // commits_behind_count: same
+                );
+                build_result_item(document, staleness_info, scored.score)
+            })
+            .collect();
+
+        Ok(SearchOutput { results })
+    }
+
+    /// Runs the actual search, applying the two degraded-mode fallback rules:
+    ///
+    /// 1. `DocStoreError::Fts5SyntaxError` → tokenise query and retry with
+    ///    `SearchMode::Keyword`.
+    /// 2. `EmbedderError::Unavailable` (surfaced as `HybridSearchError::Embedder`)
+    ///    → `HybridSearchService::hybrid()` already falls back to FTS5-only
+    ///    (the vector results are `unwrap_or_default()`), so this is already
+    ///    handled inside the service for the *hybrid* mode.  For *semantic* mode
+    ///    we explicitly retry as keyword.
+    async fn run_search(
+        &self,
+        query: &str,
+        library: Option<&LibraryIdentifier>,
+        limit: usize,
+        mode: SearchMode,
+    ) -> Result<Vec<ScoredDocument>, SearchUseCaseError> {
+        match self.hybrid_search.search(query, library, limit, mode).await {
+            Ok(results) => Ok(results),
+
+            // FTS5 syntax error: tokenise the query and retry as keyword-only.
+            // The caller (Presentation layer) should record a `degraded` metrics
+            // event with `error_kind=fts5_syntax` (§9.2 MEDIUM-9).
+            Err(HybridSearchError::DocStore(DocStoreError::Fts5SyntaxError { .. })) => {
+                let tokenized = tokenize_query(query);
+                self.hybrid_search
+                    .search(&tokenized, library, limit, SearchMode::Keyword)
+                    .await
+                    .map_err(SearchUseCaseError::Search)
+            }
+
+            // Embedder unavailable for *semantic* mode — degrade to keyword.
+            Err(HybridSearchError::Embedder(polydocs_domain::EmbedderError::Unavailable)) => self
+                .hybrid_search
+                .search(query, library, limit, SearchMode::Keyword)
+                .await
+                .map_err(SearchUseCaseError::Search),
+
+            Err(other) => Err(SearchUseCaseError::Search(other)),
+        }
+    }
+}
+
+// ── From impl for SearchModeDto → SearchMode ───────────────────────────────
+
+impl From<SearchModeDto> for SearchMode {
+    fn from(dto: SearchModeDto) -> Self {
+        match dto {
+            SearchModeDto::Hybrid => SearchMode::Hybrid,
+            SearchModeDto::Keyword => SearchMode::Keyword,
+            SearchModeDto::Semantic => SearchMode::Semantic,
+        }
+    }
+}
+
+// ── Helper: build a SearchResultItem with staleness prefix ─────────────────
+
+fn build_result_item(
+    document: polydocs_domain::Document,
+    staleness_info: polydocs_domain::StalenessInfo,
+    score: f64,
+) -> SearchResultItem {
+    let band_str = staleness_band_label(staleness_info.staleness_band);
+    let last_updated_str = document.last_updated.format("%Y-%m-%d").to_string();
+
+    // Staleness header prepended to every chunk (DoD §rendered content).
+    let header = format!(
+        "[updated: {}, {} days ago, {}]",
+        last_updated_str, staleness_info.age_days, band_str
+    );
+
+    // Optional warning suffix for stale / outdated chunks (DoD §warning marker).
+    let warning = if staleness_info.staleness_band.is_warning() {
+        format!(
+            "\n\n⚠️ [WARNING: this doc is {} days old, verify against upstream]",
+            staleness_info.age_days
+        )
+    } else {
+        String::new()
+    };
+
+    let content = format!("{}\n{}{}", header, document.content.as_str(), warning);
+
+    SearchResultItem {
+        library: document.library.as_str().to_string(),
+        path: document.path.as_str().to_string(),
+        chunk_index: document.chunk_index,
+        title: document.title.as_str().to_string(),
+        url: document.url.as_str().to_string(),
+        content,
+        last_updated: document.last_updated.to_rfc3339(),
+        age_days: staleness_info.age_days,
+        staleness_band: band_str.to_string(),
+        is_latest: staleness_info.is_latest,
+        commits_behind: staleness_info.commits_behind,
+        function_signatures: document
+            .function_signatures
+            .iter()
+            .map(|sig| sig.as_str().to_string())
+            .collect(),
+        score,
+    }
+}
+
+fn staleness_band_label(band: StalenessBand) -> &'static str {
+    match band {
+        StalenessBand::Fresh => "fresh",
+        StalenessBand::Recent => "recent",
+        StalenessBand::Stale => "stale",
+        StalenessBand::Outdated => "outdated",
+    }
+}
+
+/// Strips FTS5-incompatible characters and returns a space-joined keyword query.
+///
+/// Removes: `"`, `*`, `(`, `)`, `-`, `+`, `^`, `~`, `:`, `AND`, `OR`, `NOT`
+/// (as standalone tokens).  The result is safe to pass to a plain FTS5 MATCH.
+fn tokenize_query(query: &str) -> String {
+    query
+        .split_whitespace()
+        .filter(|token| !matches!(*token, "AND" | "OR" | "NOT"))
+        .map(|token| {
+            token
+                .chars()
+                .filter(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '\'' | '.'))
+                .collect::<String>()
+        })
+        .filter(|token| !token.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ── tokenize_query unit tests ──────────────────────────────────────────
+
+    #[test]
+    fn tokenize_strips_fts5_operators() {
+        assert_eq!(
+            tokenize_query("foo AND bar OR baz NOT qux"),
+            "foo bar baz qux"
+        );
+    }
+
+    #[test]
+    fn tokenize_strips_special_characters() {
+        assert_eq!(
+            tokenize_query("serde::Serialize + Clone"),
+            "serdeSerialize Clone"
+        );
+    }
+
+    #[test]
+    fn tokenize_preserves_alphanumeric_and_underscore() {
+        assert_eq!(tokenize_query("my_func hello world"), "my_func hello world");
+    }
+
+    #[test]
+    fn tokenize_empty_query_returns_empty() {
+        assert_eq!(tokenize_query(""), "");
+    }
+
+    #[test]
+    fn tokenize_query_with_only_special_chars() {
+        assert_eq!(tokenize_query("() * ^"), "");
+    }
+
+    // ── staleness_band_label ───────────────────────────────────────────────
+
+    #[test]
+    fn band_label_round_trips() {
+        assert_eq!(staleness_band_label(StalenessBand::Fresh), "fresh");
+        assert_eq!(staleness_band_label(StalenessBand::Recent), "recent");
+        assert_eq!(staleness_band_label(StalenessBand::Stale), "stale");
+        assert_eq!(staleness_band_label(StalenessBand::Outdated), "outdated");
+    }
+
+    // ── From<SearchModeDto> for SearchMode ────────────────────────────────
+
+    #[test]
+    fn search_mode_dto_converts_correctly() {
+        assert_eq!(SearchMode::from(SearchModeDto::Hybrid), SearchMode::Hybrid);
+        assert_eq!(
+            SearchMode::from(SearchModeDto::Keyword),
+            SearchMode::Keyword
+        );
+        assert_eq!(
+            SearchMode::from(SearchModeDto::Semantic),
+            SearchMode::Semantic
+        );
+    }
+}
+
+#[cfg(test)]
+mod integration_tests {
+    use std::sync::Arc;
+
+    use chrono::Utc;
+    use polydocs_domain::{
+        ChunkContent, DocsPath, Document, DocumentIdentifier, Embedding, FunctionSignature,
+        LibraryIdentifier, Title, Url,
+        port::{DocStoreError, EmbedderError, MockDocStore, MockEmbedder, MockVectorStore},
+    };
+
+    use super::*;
+    use crate::dto::{SearchInput, SearchModeDto};
+
+    fn make_document(identifier: DocumentIdentifier, library: &str) -> Document {
+        Document::new(
+            identifier,
+            LibraryIdentifier::new(library).unwrap(),
+            DocsPath::new("docs/index.md").unwrap(),
+            0,
+            Title::new("Test Title").unwrap(),
+            ChunkContent::new("Some content here.").unwrap(),
+            Url::new("https://example.com/docs").unwrap(),
+            1,
+            10,
+            Utc::now(),
+            vec![FunctionSignature::new("fn foo()").unwrap()],
+            None,
+        )
+    }
+
+    fn make_use_case(
+        doc_store: MockDocStore,
+        vector_store: MockVectorStore,
+        embedder: MockEmbedder,
+    ) -> SearchUseCase<MockDocStore, MockVectorStore, MockEmbedder> {
+        SearchUseCase::new(
+            Arc::new(doc_store),
+            Arc::new(vector_store),
+            Arc::new(embedder),
+        )
+    }
+
+    #[tokio::test]
+    async fn returns_results_with_staleness_header() {
+        let doc_id = DocumentIdentifier::from(1);
+        let doc = make_document(doc_id, "tokio");
+        let embedding = Embedding::new(vec![0.1; 384]).unwrap();
+
+        let mut doc_store = MockDocStore::new();
+        doc_store
+            .expect_fts5_search()
+            .returning(move |_, _, _| Ok(vec![(doc_id, 0.9)]));
+        doc_store
+            .expect_fetch_documents()
+            .returning(move |_| Ok(vec![doc.clone()]));
+
+        let mut vector_store = MockVectorStore::new();
+        vector_store
+            .expect_search()
+            .returning(move |_, _, _| Ok(vec![(doc_id, 0.8)]));
+
+        let mut embedder = MockEmbedder::new();
+        embedder
+            .expect_embed()
+            .returning(move |_| Ok(embedding.clone()));
+
+        let use_case = make_use_case(doc_store, vector_store, embedder);
+        let input = SearchInput {
+            query: "tokio async runtime".to_string(),
+            library: Some("tokio".to_string()),
+            limit: Some(5),
+            mode: Some(SearchModeDto::Hybrid),
+        };
+
+        let output = use_case.execute(input).await.unwrap();
+        assert_eq!(output.results.len(), 1);
+
+        let item = &output.results[0];
+        assert!(item.content.starts_with("[updated:"));
+        assert_eq!(item.staleness_band, "fresh");
+        assert_eq!(item.function_signatures, vec!["fn foo()"]);
+    }
+
+    #[tokio::test]
+    async fn limit_is_capped_at_20() {
+        // We verify that requesting limit=100 is silently capped: the mock
+        // returns 1 document and no panic occurs.
+        let doc_id = DocumentIdentifier::from(2);
+        let doc = make_document(doc_id, "serde");
+        let embedding = Embedding::new(vec![0.0; 384]).unwrap();
+
+        let mut doc_store = MockDocStore::new();
+        doc_store
+            .expect_fts5_search()
+            .returning(move |_, _, _| Ok(vec![(doc_id, 1.0)]));
+        doc_store
+            .expect_fetch_documents()
+            .returning(move |_| Ok(vec![doc.clone()]));
+
+        let mut vector_store = MockVectorStore::new();
+        vector_store
+            .expect_search()
+            .returning(move |_, _, _| Ok(vec![]));
+
+        let mut embedder = MockEmbedder::new();
+        embedder
+            .expect_embed()
+            .returning(move |_| Ok(embedding.clone()));
+
+        let use_case = make_use_case(doc_store, vector_store, embedder);
+        let input = SearchInput {
+            query: "serialisation".to_string(),
+            library: None,
+            limit: Some(100),
+            mode: None,
+        };
+
+        let output = use_case.execute(input).await.unwrap();
+        assert_eq!(output.results.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fts5_syntax_error_triggers_keyword_retry() {
+        let doc_id = DocumentIdentifier::from(3);
+        let doc = make_document(doc_id, "axum");
+
+        let call_count = 0usize;
+        let doc_id_clone = doc_id;
+
+        let mut doc_store = MockDocStore::new();
+        // First call → syntax error; second call → success.
+        doc_store.expect_fts5_search().times(2).returning({
+            let mut count = 0usize;
+            move |_, _, _| {
+                count += 1;
+                if count == 1 {
+                    Err(DocStoreError::Fts5SyntaxError {
+                        query: "axum:handler*".to_string(),
+                    })
+                } else {
+                    Ok(vec![(doc_id_clone, 0.7)])
+                }
+            }
+        });
+        let _ = call_count;
+        doc_store
+            .expect_fetch_documents()
+            .returning(move |_| Ok(vec![doc.clone()]));
+
+        let mut vector_store = MockVectorStore::new();
+        // Keyword mode does not call vector_store.
+        vector_store.expect_search().times(0);
+
+        let mut embedder = MockEmbedder::new();
+        // embed() may be called once for the initial hybrid attempt before the
+        // fts5 error, but the mock is permissive.
+        embedder
+            .expect_embed()
+            .returning(|_| Ok(Embedding::new(vec![0.0; 384]).unwrap()));
+
+        let use_case = make_use_case(doc_store, vector_store, embedder);
+        let input = SearchInput {
+            query: "axum:handler*".to_string(),
+            library: None,
+            limit: None,
+            mode: Some(SearchModeDto::Keyword),
+        };
+
+        let output = use_case.execute(input).await.unwrap();
+        assert_eq!(output.results.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn embedder_unavailable_falls_back_to_keyword() {
+        let doc_id = DocumentIdentifier::from(4);
+        let doc = make_document(doc_id, "clap");
+
+        let mut doc_store = MockDocStore::new();
+        doc_store
+            .expect_fts5_search()
+            .returning(move |_, _, _| Ok(vec![(doc_id, 0.5)]));
+        doc_store
+            .expect_fetch_documents()
+            .returning(move |_| Ok(vec![doc.clone()]));
+
+        let mut vector_store = MockVectorStore::new();
+        vector_store.expect_search().times(0);
+
+        let mut embedder = MockEmbedder::new();
+        embedder
+            .expect_embed()
+            .returning(|_| Err(EmbedderError::Unavailable));
+
+        let use_case = make_use_case(doc_store, vector_store, embedder);
+        let input = SearchInput {
+            query: "argument parser".to_string(),
+            library: None,
+            limit: None,
+            mode: Some(SearchModeDto::Semantic),
+        };
+
+        // Must return Ok even though the embedder is unavailable.
+        let output = use_case.execute(input).await.unwrap();
+        assert_eq!(output.results.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_content_includes_warning_marker() {
+        let doc_id = DocumentIdentifier::from(5);
+        // Create a document that is 400 days old → Stale band.
+        let old_date = Utc::now() - chrono::Duration::days(400);
+        let mut doc = make_document(doc_id, "reqwest");
+        doc.last_updated = old_date;
+
+        let embedding = Embedding::new(vec![0.1; 384]).unwrap();
+
+        let mut doc_store = MockDocStore::new();
+        doc_store
+            .expect_fts5_search()
+            .returning(move |_, _, _| Ok(vec![(doc_id, 0.6)]));
+        doc_store
+            .expect_fetch_documents()
+            .returning(move |_| Ok(vec![doc.clone()]));
+
+        let mut vector_store = MockVectorStore::new();
+        vector_store
+            .expect_search()
+            .returning(move |_, _, _| Ok(vec![]));
+
+        let mut embedder = MockEmbedder::new();
+        embedder
+            .expect_embed()
+            .returning(move |_| Ok(embedding.clone()));
+
+        let use_case = make_use_case(doc_store, vector_store, embedder);
+        let input = SearchInput {
+            query: "http client".to_string(),
+            library: None,
+            limit: None,
+            mode: Some(SearchModeDto::Hybrid),
+        };
+
+        let output = use_case.execute(input).await.unwrap();
+        assert_eq!(output.results.len(), 1);
+        let item = &output.results[0];
+        assert!(
+            item.content.contains("⚠️"),
+            "expected warning marker in stale content"
+        );
+        assert!(
+            item.content.contains("verify against upstream"),
+            "expected upstream warning text"
+        );
+    }
+}

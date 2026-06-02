@@ -11,7 +11,7 @@ pub use indexing::{
     Parser, ParserError, ParserRegistry, Writer, WriterError,
 };
 pub use preset::{PresetError, PresetRegistry};
-pub use search::{DocStore, DocStoreError, VectorStore, VectorStoreError};
+pub use search::{DocStore, DocStoreError, MetricsSummary, VectorStore, VectorStoreError};
 pub use unit_of_work::{BoxFuture, UnitOfWork, UnitOfWorkError, UnitOfWorkRepositories};
 
 #[cfg(feature = "mock")]

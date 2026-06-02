@@ -7,7 +7,7 @@ use polydocs_domain::{
 fn document_with_age_days(age_days: i64) -> Document {
     let now = fixed_now();
     Document::new(
-        DocumentIdentifier::new(42).unwrap(),
+        DocumentIdentifier::from(42),
         LibraryIdentifier::new("rust-book").unwrap(),
         DocsPath::new("src/search.md").unwrap(),
         0,

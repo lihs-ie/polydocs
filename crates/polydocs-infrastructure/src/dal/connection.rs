@@ -105,6 +105,9 @@ fn configure_pragmas(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "cache_size", -8000i64)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "mmap_size", 268_435_456i64)?;
     Ok(())
 }
 
@@ -209,6 +212,28 @@ mod tests {
                 .expect("table exists");
             assert_eq!(count, 1, "{table}");
         }
+    }
+
+    #[test]
+    fn cache_size_temp_store_mmap_size_pragmas_are_set() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = open_connection(&dir.path().join("polydocs.db")).expect("connection");
+
+        let cache_size: i64 = conn
+            .query_row("PRAGMA cache_size", [], |row| row.get(0))
+            .expect("cache_size");
+        assert_eq!(cache_size, -8000);
+
+        let temp_store: i64 = conn
+            .query_row("PRAGMA temp_store", [], |row| row.get(0))
+            .expect("temp_store");
+        // 2 = MEMORY
+        assert_eq!(temp_store, 2);
+
+        let mmap_size: i64 = conn
+            .query_row("PRAGMA mmap_size", [], |row| row.get(0))
+            .expect("mmap_size");
+        assert_eq!(mmap_size, 268_435_456);
     }
 
     #[test]

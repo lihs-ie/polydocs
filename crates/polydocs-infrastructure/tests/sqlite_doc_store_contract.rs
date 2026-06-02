@@ -36,7 +36,7 @@ fn library(identifier: &str) -> Library {
 
 fn document(library: &str, path: &str, chunk_index: u32, content: &str) -> Document {
     Document::new(
-        DocumentIdentifier::new(1).unwrap(),
+        DocumentIdentifier::from(1),
         LibraryIdentifier::new(library).unwrap(),
         DocsPath::new(path).unwrap(),
         chunk_index,
@@ -151,7 +151,7 @@ async fn document_error_paths_and_vector_cleanup_are_classified() {
     );
     assert!(matches!(
         store
-            .fetch_documents(&[identifier, DocumentIdentifier::new(999).unwrap()])
+            .fetch_documents(&[identifier, DocumentIdentifier::from(999)])
             .await
             .unwrap_err(),
         DocStoreError::Corruption { .. }
@@ -172,7 +172,7 @@ async fn document_methods_upsert_fetch_search_and_delete_by_path() {
     );
     let first = store.upsert_document(&original).await.unwrap();
     let updated = Document::new(
-        DocumentIdentifier::new(999).unwrap(),
+        DocumentIdentifier::from(999),
         original.library.clone(),
         original.path.clone(),
         original.chunk_index,

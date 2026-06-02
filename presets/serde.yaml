@@ -1,0 +1,8 @@
+identifier: serde
+name: "Serde"
+repo: "https://github.com/serde-rs/serde-rs.github.io"
+branch: "master"
+docs_path: "_src"
+base_url: "https://serde.rs"
+extensions:
+  - md

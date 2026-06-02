@@ -3,8 +3,9 @@ use std::pin::Pin;
 
 use async_trait::async_trait;
 use polydocs_domain::{
-    DocStore, DocStoreError, DocsPath, Document, DocumentIdentifier, Library, LibraryIdentifier,
-    UnitOfWork, UnitOfWorkError, UnitOfWorkRepositories, Writer, WriterError,
+    BlameEntry, CommitSha, DocStore, DocStoreError, DocsPath, Document, DocumentIdentifier,
+    Library, LibraryIdentifier, MetricsSummary, UnitOfWork, UnitOfWorkError,
+    UnitOfWorkRepositories, Writer, WriterError,
 };
 
 struct FakeDocStore;
@@ -62,15 +63,12 @@ impl DocStore for FakeDocStore {
         &self,
         _: &LibraryIdentifier,
         _: &DocsPath,
-        _: &polydocs_domain::CommitSha,
-    ) -> Result<Option<polydocs_domain::BlameEntry>, DocStoreError> {
+        _: &CommitSha,
+    ) -> Result<Option<BlameEntry>, DocStoreError> {
         Ok(None)
     }
 
-    async fn upsert_blame_entry(
-        &self,
-        _: &polydocs_domain::BlameEntry,
-    ) -> Result<(), DocStoreError> {
+    async fn upsert_blame_entry(&self, _: &BlameEntry) -> Result<(), DocStoreError> {
         Ok(())
     }
 
@@ -78,9 +76,28 @@ impl DocStore for FakeDocStore {
         &self,
         _: &LibraryIdentifier,
         _: &DocsPath,
-        _: &polydocs_domain::CommitSha,
+        _: &CommitSha,
     ) -> Result<u64, DocStoreError> {
         Ok(0)
+    }
+
+    async fn count_documents_by_library(
+        &self,
+        _library: &LibraryIdentifier,
+    ) -> Result<u64, DocStoreError> {
+        Ok(0)
+    }
+
+    async fn get_metrics_summary(
+        &self,
+        _window_hours: u32,
+    ) -> Result<MetricsSummary, DocStoreError> {
+        Ok(MetricsSummary {
+            search_count: 0,
+            avg_latency_ms: 0.0,
+            p95_latency_ms: 0.0,
+            index_error_count: 0,
+        })
     }
 }
 

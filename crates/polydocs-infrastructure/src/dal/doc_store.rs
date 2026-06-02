@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use polydocs_domain::{
     BaseUrl, BlameEntry, BlameLineInfo, ChunkContent, CommitSha, DocStore, DocStoreError, DocsPath,
     Document, DocumentIdentifier, FunctionSignature, Library, LibraryIdentifier, LibraryName,
-    StalenessThresholds, Title, Url,
+    MetricsSummary, StalenessThresholds, Title, Url,
 };
 use rusqlite::{
     Connection, OptionalExtension, params, params_from_iter,
@@ -99,7 +99,7 @@ impl DocStore for SqliteDocStore {
             .map_err(|err| map_sqlite_error(err, None))?;
         conn.execute("DELETE FROM documents_vec WHERE doc_id = ?1", [identifier])
             .map_err(|err| map_sqlite_error(err, None))?;
-        DocumentIdentifier::new(identifier).map_err(corruption_from_validation)
+        Ok(DocumentIdentifier::from(identifier))
     }
 
     async fn fts5_search<'a>(
@@ -384,6 +384,91 @@ impl DocStore for SqliteDocStore {
             .map_err(|err| map_sqlite_error(err, None))?;
         Ok(deleted as u64)
     }
+
+    async fn count_documents_by_library(
+        &self,
+        library: &LibraryIdentifier,
+    ) -> Result<u64, DocStoreError> {
+        let _transaction_guard = self.transaction_guard().await;
+        let conn = self.connection.lock().await;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM documents WHERE library = ?1",
+                params![library.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|err| map_sqlite_error(err, None))?;
+        Ok(count as u64)
+    }
+
+    async fn get_metrics_summary(
+        &self,
+        window_hours: u32,
+    ) -> Result<MetricsSummary, DocStoreError> {
+        let _transaction_guard = self.transaction_guard().await;
+        let conn = self.connection.lock().await;
+
+        // Search count and latency stats over the last `window_hours` hours.
+        let search_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM metrics_events
+                 WHERE event_type = 'search'
+                   AND timestamp >= datetime('now', printf('-%d hours', ?1))",
+                params![window_hours],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+
+        // Latency values (ms) for all search events sorted for percentile calc.
+        let latencies: Vec<f64> = {
+            let mut statement = conn
+                .prepare(
+                    "SELECT CAST(latency_ms AS REAL) FROM metrics_events
+                     WHERE event_type = 'search'
+                       AND latency_ms IS NOT NULL
+                       AND timestamp >= datetime('now', printf('-%d hours', ?1))
+                     ORDER BY latency_ms ASC",
+                )
+                .map_err(|err| map_sqlite_error(err, None))?;
+            statement
+                .query_map(params![window_hours], |row| row.get::<_, f64>(0))
+                .map_err(|err| map_sqlite_error(err, None))?
+                .filter_map(|r| r.ok())
+                .collect()
+        };
+
+        let avg_latency_ms = if latencies.is_empty() {
+            0.0
+        } else {
+            latencies.iter().sum::<f64>() / latencies.len() as f64
+        };
+
+        let p95_latency_ms = if latencies.is_empty() {
+            0.0
+        } else {
+            let index =
+                ((0.95 * (latencies.len() as f64 - 1.0)).round() as usize).min(latencies.len() - 1);
+            latencies[index]
+        };
+
+        // Error count: any event with status = 'error' in the window.
+        let index_error_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM metrics_events
+                 WHERE status = 'error'
+                   AND timestamp >= datetime('now', printf('-%d hours', ?1))",
+                params![window_hours],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+
+        Ok(MetricsSummary {
+            search_count: search_count as u64,
+            avg_latency_ms,
+            p95_latency_ms,
+            index_error_count: index_error_count as u64,
+        })
+    }
 }
 
 fn delete_vectors_for_documents(
@@ -421,7 +506,7 @@ fn document_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Documen
 
     Ok((|| {
         Ok(Document::new(
-            DocumentIdentifier::new(identifier).map_err(corruption_from_validation)?,
+            DocumentIdentifier::from(identifier),
             LibraryIdentifier::new(library).map_err(corruption_from_validation)?,
             DocsPath::new(path).map_err(corruption_from_validation)?,
             u32::try_from(chunk_index).map_err(|_| corruption("invalid chunk_index"))?,

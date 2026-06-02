@@ -1,0 +1,313 @@
+.TH POLYDOCS 1 "2026-06-02" "polydocs 1.0.0" "User Commands"
+.SH NAME
+polydocs \- local\-first docs context provider for AI coding agents
+.SH SYNOPSIS
+.B polydocs
+[\fIGLOBAL OPTIONS\fR]
+.I COMMAND
+[\fICOMMAND OPTIONS\fR]
+.SH DESCRIPTION
+.B polydocs
+fetches library documentation from GitHub via sparse checkout, indexes it
+into a local SQLite database (FTS5 full\-text search + vector embeddings),
+and exposes it to AI coding editors through an MCP stdio server.
+.PP
+No external service is required.
+All data is stored on the local machine.
+.SH GLOBAL OPTIONS
+.TP
+.BI \-\-config " PATH"
+Path to the configuration file.
+Default: \fI$XDG_CONFIG_HOME/polydocs/config.toml\fR
+.TP
+.BI \-\-db " PATH"
+Path to the SQLite database.
+Default: \fI$XDG_DATA_HOME/polydocs/index.db\fR
+.TP
+.BI \-\-log\-level " LEVEL"
+Log verbosity.
+One of \fBtrace\fR, \fBdebug\fR, \fBinfo\fR, \fBwarn\fR, \fBerror\fR.
+Default: \fBwarn\fR
+.TP
+.B \-\-json
+Force JSON output (equivalent to \fB\-\-format json\fR).
+.TP
+.B \-V, \-\-version
+Print version and exit.
+.TP
+.B \-h, \-\-help
+Print help and exit.
+.SH COMMANDS
+.SS add
+Index a library from a GitHub repository.
+.PP
+.B polydocs add
+.I LIBRARY
+[\fB\-\-preset\fR \fINAME\fR]
+[\fB\-\-repo\fR \fIURL\fR]
+[\fB\-\-branch\fR \fIBRANCH\fR]
+[\fB\-\-docs\-path\fR \fIPATH\fR]
+[\fB\-\-base\-url\fR \fIURL\fR]
+[\fB\-\-extensions\fR \fIEXTS\fR]
+[\fB\-\-no\-embed\fR]
+.TP
+.I LIBRARY
+Identifier for the library (used in search and sync commands).
+.TP
+.BI \-\-preset " NAME"
+Use a bundled preset (e.g., \fBnextjs\fR, \fBreact\fR, \fBtokio\fR).
+When omitted, \fB\-\-repo\fR is required.
+.TP
+.BI \-\-repo " URL"
+Git repository URL.
+Required when \fB\-\-preset\fR is not given.
+.TP
+.BI \-\-branch " BRANCH"
+Branch to check out.
+Default: \fBmain\fR
+.TP
+.BI \-\-docs\-path " PATH"
+Path within the repository to sparse\-checkout.
+Default: \fBdocs/\fR
+.TP
+.BI \-\-base\-url " URL"
+Public documentation URL prefix used to construct result URLs.
+.TP
+.BI \-\-extensions " EXTS"
+Comma\-separated list of file extensions to index.
+Default: \fBmd,mdx\fR
+.TP
+.B \-\-no\-embed
+Skip vector embedding.
+FTS5 keyword search only.
+.SS remove
+Remove a library and its index.
+.PP
+.B polydocs remove
+.I LIBRARY
+[\fB\-\-force\fR]
+.TP
+.B \-\-force
+Skip the interactive confirmation prompt.
+.SS list
+Show all indexed libraries with staleness information.
+.PP
+.B polydocs list
+[\fB\-\-format\fR \fIFMT\fR]
+.TP
+.BI \-\-format " FMT"
+Output format: \fBtable\fR (default), \fBjson\fR, or \fBprometheus\fR.
+.SS search
+Run a hybrid search from the command line.
+.PP
+.B polydocs search
+.I QUERY
+[\fB\-\-library\fR \fINAME\fR]
+[\fB\-\-limit\fR \fIN\fR]
+[\fB\-\-mode\fR \fIMODE\fR]
+[\fB\-\-format\fR \fIFMT\fR]
+.TP
+.I QUERY
+Natural language search query.
+.TP
+.BI \-\-library " NAME"
+Restrict results to a single library.
+.TP
+.BI \-\-limit " N"
+Number of results to return (default: 5, max: 20).
+.TP
+.BI \-\-mode " MODE"
+Search mode: \fBkeyword\fR (FTS5 only), \fBsemantic\fR (vector only),
+or \fBhybrid\fR (RRF\-combined, default).
+.TP
+.BI \-\-format " FMT"
+Output format: \fBtext\fR (default) or \fBjson\fR.
+.SS sync
+Fetch upstream changes and re\-index modified documents.
+.PP
+.B polydocs sync
+[\fILIBRARY\fR]
+[\fB\-\-force\fR]
+[\fB\-\-no\-embed\fR]
+[\fB\-\-experimental\-schedule\fR \fICRON\fR]
+.TP
+.I LIBRARY
+Library to sync.
+When omitted, all indexed libraries are synced.
+.TP
+.B \-\-force
+Force a full rebuild instead of an incremental update.
+.TP
+.B \-\-no\-embed
+Re\-index without updating vector embeddings.
+.TP
+.BI \-\-experimental\-schedule " CRON"
+.B [EXPERIMENTAL]
+Start a background daemon that syncs on the given crontab schedule.
+This flag is experimental and may change in a minor release.
+.SS setup
+Write the MCP server entry to an editor's configuration file.
+.PP
+.B polydocs setup
+\fB\-\-editor\fR \fIEDITOR\fR
+[\fB\-\-dry\-run\fR]
+.TP
+.BI \-\-editor " EDITOR"
+Target editor.
+One of \fBclaude\-code\fR, \fBcursor\fR, \fBcline\fR, or \fBcodex\fR.
+.TP
+.B \-\-dry\-run
+Preview the configuration change without writing to disk.
+.SS serve
+Start the MCP stdio server.
+Editors call this automatically via the configuration written by
+.BR "polydocs setup" .
+.PP
+.B polydocs serve
+.SS auth
+Manage the GitHub personal access token stored in the OS keychain.
+.PP
+.B polydocs auth
+.B login
+| \fBlogout\fR | \fBstatus\fR
+.TP
+.B login
+Prompt for a token and store it in the OS keychain.
+.TP
+.B logout
+Remove the stored token from the OS keychain.
+.TP
+.B status
+Display whether a token is stored and, if so, its expiry date.
+.SS trust
+Manage the origin allowlist.
+Only repositories hosted under an allowed origin prefix can be indexed.
+.PP
+.B polydocs trust
+.B list
+| \fBadd\fR \fIORIGIN\fR | \fBremove\fR \fIORIGIN\fR
+.TP
+.B list
+Print all allowed origin prefixes.
+.TP
+.B add \fIORIGIN\fR
+Add a URL prefix to the allowlist.
+.TP
+.B remove \fIORIGIN\fR
+Remove a URL prefix from the allowlist.
+.SS metrics
+Display search and index statistics.
+.PP
+.B polydocs metrics
+[\fB\-\-format\fR \fIFMT\fR]
+.TP
+.BI \-\-format " FMT"
+Output format: \fBjson\fR (default) or \fBprometheus\fR.
+.SS preset-validate
+Validate preset YAML files against the registry schema.
+.PP
+.B polydocs preset\-validate
+[\fIPRESET\fR]
+[\fB\-\-all\fR]
+.TP
+.I PRESET
+Name of a specific preset to validate.
+When omitted and \fB\-\-all\fR is not given, validates all presets.
+.TP
+.B \-\-all
+Validate all bundled presets explicitly.
+.SS eval
+Run the retrieval quality benchmark.
+.PP
+.B polydocs eval
+[\fILIBRARY\fR]
+[\fB\-\-questions\fR \fIPATH\fR]
+[\fB\-\-grid\-search\fR]
+[\fB\-\-format\fR \fIFMT\fR]
+.TP
+.I LIBRARY
+Library to evaluate.
+When omitted, all libraries in the golden set are evaluated.
+.TP
+.BI \-\-questions " PATH"
+Path to the golden question set YAML.
+Default: \fItests/fixtures/eval/questions.yaml\fR
+.TP
+.B \-\-grid\-search
+Perform a grid search over RRF \fIα\fR/\fIβ\fR/\fIk\fR parameters.
+.TP
+.BI \-\-format " FMT"
+Output format: \fBtext\fR (default) or \fBjson\fR.
+.SH EXIT CODES
+.TP
+.B 0
+Success.
+.TP
+.B 1
+Resource not found (library, document, or preset does not exist),
+or library already indexed (\fBadd\fR).
+.TP
+.B 2
+External error: Git clone, fetch, or GitHub authentication failure.
+.TP
+.B 3
+Permission denied: repository origin is not in the allowlist.
+.TP
+.B 4
+Offline mode is active and the requested operation requires network access.
+.TP
+.B 5
+Internal error: database, I/O, or unexpected failure.
+.TP
+.B 64
+Configuration or input validation error.
+.SH QUICK START
+Install polydocs and run the first search in 5 steps:
+.PP
+.nf
+    brew install lihs-ie/polydocs/polydocs     # step 1: install
+    polydocs add nextjs \-\-preset nextjs        # step 2: index a library
+    polydocs setup \-\-editor claude\-code        # step 3: configure editor
+    # step 4: restart your editor
+    # step 5: ask your AI agent about Next.js
+.fi
+.SH FILES
+.TP
+.I $XDG_CONFIG_HOME/polydocs/config.toml
+Main configuration file (default path).
+.TP
+.I $XDG_DATA_HOME/polydocs/index.db
+SQLite database containing the full\-text and vector index (default path).
+.SH MCP PROTOCOL
+.B polydocs serve
+speaks JSON\-RPC 2.0 over stdio, protocol version \fB2025\-11\-25\fR
+(rmcp 1.7.0).
+The server exposes three stable tools:
+.TP
+.B search
+Hybrid FTS5 + vector search.
+Required parameter: \fBquery\fR (string).
+.TP
+.B read
+Retrieve full document content by \fBdoc_id\fR or \fBlibrary\fR + \fBpath\fR.
+.TP
+.B list_libraries
+Return all indexed libraries with freshness metadata.
+No parameters required.
+.SH ENVIRONMENT
+.TP
+.B XDG_CONFIG_HOME
+Base directory for the configuration file.
+Falls back to \fI~/.config\fR when unset.
+.TP
+.B XDG_DATA_HOME
+Base directory for the SQLite database.
+Falls back to \fI~/.local/share\fR when unset.
+.SH BUGS
+Report bugs at \fIhttps://github.com/lihs-ie/polydocs/issues\fR.
+.SH AUTHORS
+lihs <lihs.dev@gmail.com>
+.SH LICENSE
+MIT OR Apache\-2.0.
+.SH SEE ALSO
+Project documentation: \fIhttps://github.com/lihs-ie/polydocs\fR

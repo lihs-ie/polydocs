@@ -4,7 +4,6 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 pub const SEARCH_MAX_LIMIT: u8 = 20;
 pub const SEARCH_DEFAULT_LIMIT: u8 = 10;
 pub const QUERY_MAX_LENGTH: u16 = 512;
-pub const READ_MAX_BYTES: usize = 64 * 1024;
 
 pub const TOOL_SEARCH: &str = "search";
 pub const TOOL_READ: &str = "read";
@@ -80,13 +79,6 @@ fn read_tool() -> Value {
                     "type": "integer",
                     "minimum": 0,
                     "description": "Optional chunk index. Prefer this for token-bounded reads."
-                },
-                "max_bytes": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": READ_MAX_BYTES,
-                    "default": READ_MAX_BYTES,
-                    "description": "Safety cap for full-document reads."
                 }
             }
         },
@@ -138,7 +130,7 @@ fn read_output_schema() -> Value {
             "staleness_band": staleness_band_schema(),
             "is_latest": { "type": "boolean" },
             "commits_behind": { "type": "integer", "minimum": 0 },
-            "chunk_count": { "type": "integer", "minimum": 0 },
+            "chunk_count": { "type": "integer", "minimum": 1 },
             "chunk_index": { "type": "integer", "minimum": 0 },
             "function_signatures": {
                 "type": "array",
@@ -276,7 +268,7 @@ fn validate_read_arguments(arguments: &Value) -> Result<(), String> {
         .ok_or_else(|| "arguments must be an object".to_string())?;
     reject_unknown_keys(
         object.keys().map(String::as_str),
-        &["doc_id", "library", "path", "chunk_index", "max_bytes"],
+        &["doc_id", "library", "path", "chunk_index"],
     )?;
 
     let has_doc_selector = object.contains_key("doc_id");
@@ -325,15 +317,6 @@ fn validate_read_arguments(arguments: &Value) -> Result<(), String> {
         .is_some_and(|value| !value.is_i64())
     {
         return Err("chunk_index must be an integer".to_string());
-    }
-
-    if let Some(max_bytes) = object.get("max_bytes").and_then(Value::as_u64) {
-        if max_bytes == 0 || max_bytes > READ_MAX_BYTES as u64 {
-            return Err(format!("max_bytes must be between 1 and {READ_MAX_BYTES}"));
-        }
-    }
-    if object.get("max_bytes").is_some_and(|value| !value.is_u64()) {
-        return Err("max_bytes must be an integer".to_string());
     }
 
     Ok(())

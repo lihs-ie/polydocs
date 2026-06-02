@@ -197,13 +197,10 @@ fn preset_identifier_uses_same_kebab_case_rules() {
 }
 
 #[test]
-fn document_identifier_exposes_db_identifier_and_checked_constructor() {
+fn document_identifier_exposes_db_identifier_via_from() {
     assert_eq!(DocumentIdentifier::from(42).as_i64(), 42);
-    assert_eq!(DocumentIdentifier::new(1).expect("valid").as_i64(), 1);
-    assert!(matches!(
-        DocumentIdentifier::new(0),
-        Err(ValidationError::OutOfRange { .. })
-    ));
+    assert_eq!(DocumentIdentifier::from(1).as_i64(), 1);
+    assert_eq!(DocumentIdentifier::from(-1).as_i64(), -1);
 }
 
 #[test]

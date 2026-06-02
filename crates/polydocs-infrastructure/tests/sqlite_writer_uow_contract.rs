@@ -47,7 +47,7 @@ fn document_for_library(
     vector: Option<Embedding>,
 ) -> Document {
     Document::new(
-        DocumentIdentifier::new(1).unwrap(),
+        DocumentIdentifier::from(1),
         LibraryIdentifier::new(library).unwrap(),
         DocsPath::new(path).unwrap(),
         chunk_index,

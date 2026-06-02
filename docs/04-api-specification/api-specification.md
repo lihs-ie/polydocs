@@ -499,7 +499,7 @@ library=fastapi top1=0.94  top3=0.98  top10=1.00  p95=92ms
 | `auth logout` | OS 鍵ストアから token を削除 |
 | `auth status` | token 存在確認と有効期限を表示 |
 
-終了コード: 0=成功 / 2=GitHub authentication/verification failed / 5=keychain・IO error
+終了コード: 0=成功 / 64=empty token (CLI validation error) / 5=keychain・IO error
 
 ---
 

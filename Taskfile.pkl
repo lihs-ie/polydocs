@@ -97,12 +97,26 @@ local checkAll = new Task {
   deps { checkFmt; checkClippy; checkTest; checkFitness }
 }
 
+local bench = new Task {
+  name = "bench"
+  description = "cargo bench --package polydocs-infrastructure (nightly cron: search latency p95 / indexing throughput)"
+  cmd = "cargo bench --package polydocs-infrastructure"
+  inputs {
+    "crates/polydocs-infrastructure/benches/**/*.rs"
+    "crates/polydocs-infrastructure/src/**/*.rs"
+    "crates/polydocs-infrastructure/Cargo.toml"
+    "Cargo.toml"
+    "Cargo.lock"
+  }
+}
+
 tasks {
   fmt
   lint
   test
   build
   eval
+  bench
   checkFmt
   checkClippy
   checkTest

@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use polydocs_domain::{
     BlameEntry, CommitSha, DocStore, DocStoreError, DocsPath, Document, DocumentIdentifier,
-    Embedding, Library, LibraryIdentifier, VectorStore, VectorStoreError,
+    Embedding, Library, LibraryIdentifier, MetricsSummary, VectorStore, VectorStoreError,
 };
 
 struct FakeVectorStore;
@@ -23,7 +23,7 @@ impl VectorStore for FakeVectorStore {
         _library: Option<&'a LibraryIdentifier>,
         _limit: usize,
     ) -> Result<Vec<(DocumentIdentifier, f64)>, VectorStoreError> {
-        Ok(vec![(DocumentIdentifier::new(1).unwrap(), 0.5)])
+        Ok(vec![(DocumentIdentifier::from(1), 0.5)])
     }
 
     async fn delete(&self, document: DocumentIdentifier) -> Result<(), VectorStoreError> {
@@ -56,7 +56,7 @@ impl DocStore for FakeDocStore {
         _library: Option<&'a LibraryIdentifier>,
         _limit: usize,
     ) -> Result<Vec<(DocumentIdentifier, f64)>, DocStoreError> {
-        Ok(vec![(DocumentIdentifier::new(1).unwrap(), -1.0)])
+        Ok(vec![(DocumentIdentifier::from(1), -1.0)])
     }
 
     async fn fetch_documents(
@@ -114,11 +114,30 @@ impl DocStore for FakeDocStore {
     ) -> Result<u64, DocStoreError> {
         Ok(0)
     }
+
+    async fn count_documents_by_library(
+        &self,
+        _library: &LibraryIdentifier,
+    ) -> Result<u64, DocStoreError> {
+        Ok(0)
+    }
+
+    async fn get_metrics_summary(
+        &self,
+        _window_hours: u32,
+    ) -> Result<MetricsSummary, DocStoreError> {
+        Ok(MetricsSummary {
+            search_count: 0,
+            avg_latency_ms: 0.0,
+            p95_latency_ms: 0.0,
+            index_error_count: 0,
+        })
+    }
 }
 
 #[tokio::test]
 async fn search_ports_use_document_identifier() {
-    let document = DocumentIdentifier::new(1).unwrap();
+    let document = DocumentIdentifier::from(1);
     let embedding = Embedding::new(vec![0.0; Embedding::DIM]).unwrap();
     let library = LibraryIdentifier::new("rust-book").unwrap();
     let path = DocsPath::new("src/doc.md").unwrap();

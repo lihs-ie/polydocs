@@ -1,5 +1,6 @@
 use std::{borrow::Cow, io, sync::Arc};
 
+use async_trait::async_trait;
 use rmcp::{
     ErrorData, ServerHandler,
     model::{
@@ -80,9 +81,9 @@ where
         }
 
         let output = match name {
-            TOOL_SEARCH => self.backend.search(arguments),
-            TOOL_READ => self.backend.read(arguments),
-            TOOL_LIST_LIBRARIES => self.backend.list_libraries(arguments),
+            TOOL_SEARCH => self.backend.search(arguments).await,
+            TOOL_READ => self.backend.read(arguments).await,
+            TOOL_LIST_LIBRARIES => self.backend.list_libraries(arguments).await,
             _ => Err(BackendFailure {
                 kind: McpErrorKind::InvalidParams,
                 detail: format!("unknown tool: {name}"),
@@ -96,10 +97,11 @@ where
     }
 }
 
+#[async_trait]
 pub trait McpBackend: Clone + Send + Sync + 'static {
-    fn search(&self, arguments: Value) -> Result<Value, BackendFailure>;
-    fn read(&self, arguments: Value) -> Result<Value, BackendFailure>;
-    fn list_libraries(&self, arguments: Value) -> Result<Value, BackendFailure>;
+    async fn search(&self, arguments: Value) -> Result<Value, BackendFailure>;
+    async fn read(&self, arguments: Value) -> Result<Value, BackendFailure>;
+    async fn list_libraries(&self, arguments: Value) -> Result<Value, BackendFailure>;
 }
 
 #[derive(Clone, Debug)]
@@ -137,16 +139,17 @@ impl Default for InMemoryBackend {
     }
 }
 
+#[async_trait]
 impl McpBackend for InMemoryBackend {
-    fn search(&self, _arguments: Value) -> Result<Value, BackendFailure> {
+    async fn search(&self, _arguments: Value) -> Result<Value, BackendFailure> {
         Ok(self.search_response.clone())
     }
 
-    fn read(&self, _arguments: Value) -> Result<Value, BackendFailure> {
+    async fn read(&self, _arguments: Value) -> Result<Value, BackendFailure> {
         Ok(self.read_response.clone())
     }
 
-    fn list_libraries(&self, _arguments: Value) -> Result<Value, BackendFailure> {
+    async fn list_libraries(&self, _arguments: Value) -> Result<Value, BackendFailure> {
         Ok(self.list_libraries_response.clone())
     }
 }
@@ -154,27 +157,44 @@ impl McpBackend for InMemoryBackend {
 #[derive(Clone, Debug, Default)]
 pub struct BootstrapBackend;
 
+#[async_trait]
 impl McpBackend for BootstrapBackend {
-    fn search(&self, _arguments: Value) -> Result<Value, BackendFailure> {
+    async fn search(&self, _arguments: Value) -> Result<Value, BackendFailure> {
         Ok(json!({ "results": [] }))
     }
 
-    fn read(&self, _arguments: Value) -> Result<Value, BackendFailure> {
+    async fn read(&self, _arguments: Value) -> Result<Value, BackendFailure> {
         Err(BackendFailure {
             kind: McpErrorKind::DocumentNotFound,
             detail: "No indexed document store is wired yet".to_string(),
         })
     }
 
-    fn list_libraries(&self, _arguments: Value) -> Result<Value, BackendFailure> {
+    async fn list_libraries(&self, _arguments: Value) -> Result<Value, BackendFailure> {
         Ok(json!({ "libraries": [] }))
     }
 }
 
+/// Run the MCP server over stdio using the `BootstrapBackend` placeholder.
+///
+/// Deprecated: prefer `run_stdio_with_backend` for production use.
+/// This function remains for backward compatibility during the transition.
+#[deprecated(note = "use run_stdio_with_backend instead")]
 pub async fn run_stdio() -> io::Result<()> {
     run_rmcp_stdio(BootstrapBackend)
         .await
         .map_err(io::Error::other)
+}
+
+/// Run the MCP server over stdio using the provided backend.
+///
+/// This is the production entry point. The caller (composition root) is
+/// responsible for constructing the backend with real infrastructure.
+pub async fn run_stdio_with_backend<B>(backend: B) -> io::Result<()>
+where
+    B: McpBackend,
+{
+    run_rmcp_stdio(backend).await.map_err(io::Error::other)
 }
 
 async fn run_rmcp_stdio<B>(backend: B) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
@@ -258,9 +278,9 @@ where
         validate_tool_arguments(&request.name, &arguments).map_err(rmcp_invalid_params)?;
 
         let output = match request.name.as_ref() {
-            TOOL_SEARCH => self.inner.backend.search(arguments),
-            TOOL_READ => self.inner.backend.read(arguments),
-            TOOL_LIST_LIBRARIES => self.inner.backend.list_libraries(arguments),
+            TOOL_SEARCH => self.inner.backend.search(arguments).await,
+            TOOL_READ => self.inner.backend.read(arguments).await,
+            TOOL_LIST_LIBRARIES => self.inner.backend.list_libraries(arguments).await,
             name => Err(BackendFailure {
                 kind: McpErrorKind::MethodNotFound,
                 detail: format!("unknown tool: {name}"),
@@ -470,20 +490,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bootstrap_backend_is_empty_until_composition_root_is_wired() {
+    #[tokio::test]
+    async fn bootstrap_backend_is_empty_until_composition_root_is_wired() {
         let backend = BootstrapBackend;
         assert_eq!(
-            backend.search(json!({ "query": "abc" })).expect("search"),
+            backend
+                .search(json!({ "query": "abc" }))
+                .await
+                .expect("search"),
             json!({ "results": [] })
         );
         assert_eq!(
-            backend.list_libraries(json!({})).expect("list"),
+            backend.list_libraries(json!({})).await.expect("list"),
             json!({ "libraries": [] })
         );
 
         let read = backend
             .read(json!({ "doc_id": 1 }))
+            .await
             .expect_err("read is not wired");
         assert!(matches!(read.kind, McpErrorKind::DocumentNotFound));
         assert!(read.detail.contains("No indexed document store"));

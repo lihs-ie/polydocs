@@ -1,0 +1,8 @@
+identifier: tokio
+name: "Tokio"
+repo: "https://github.com/tokio-rs/website"
+branch: "master"
+docs_path: "content/tokio/docs"
+base_url: "https://tokio.rs/tokio/tutorial"
+extensions:
+  - md

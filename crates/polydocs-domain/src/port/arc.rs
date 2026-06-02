@@ -7,7 +7,7 @@ use crate::{
     Embedding, Library, LibraryIdentifier,
 };
 
-use super::{DocStore, DocStoreError, VectorStore, VectorStoreError};
+use super::{DocStore, DocStoreError, MetricsSummary, VectorStore, VectorStoreError};
 
 #[async_trait]
 impl<T> VectorStore for Arc<T>
@@ -117,6 +117,20 @@ where
         self.as_ref()
             .gc_blame_cache(library, path, latest_sha)
             .await
+    }
+
+    async fn count_documents_by_library(
+        &self,
+        library: &LibraryIdentifier,
+    ) -> Result<u64, DocStoreError> {
+        self.as_ref().count_documents_by_library(library).await
+    }
+
+    async fn get_metrics_summary(
+        &self,
+        window_hours: u32,
+    ) -> Result<MetricsSummary, DocStoreError> {
+        self.as_ref().get_metrics_summary(window_hours).await
     }
 }
 

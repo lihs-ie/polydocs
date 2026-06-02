@@ -1,14 +1,11 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+pub mod dto;
+pub mod error;
+pub mod preset;
+pub mod use_case;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use preset::YamlPresetRegistry;
+pub use use_case::{
+    AddLibraryManualUseCase, AddLibraryUseCase, EvalRetrievalUseCase, GetMetricsUseCase,
+    ListLibrariesUseCase, ManageTrustUseCase, ReadDocumentUseCase, SearchUseCase,
+    SetupEditorUseCase, SyncLibraryUseCase, ValidatePresetsUseCase,
+};

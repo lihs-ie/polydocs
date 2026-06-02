@@ -5,6 +5,21 @@ use crate::{
     LibraryIdentifier,
 };
 
+/// Aggregated metrics summary returned by `DocStore::get_metrics_summary`.
+///
+/// Covers the most recent `window_hours` hours of `metrics_events` records.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetricsSummary {
+    /// Total number of search events in the window.
+    pub search_count: u64,
+    /// Mean latency across all search events (ms). `0.0` when `search_count == 0`.
+    pub avg_latency_ms: f64,
+    /// 95th-percentile latency across all search events (ms). `0.0` when `search_count == 0`.
+    pub p95_latency_ms: f64,
+    /// Total number of events with `status = 'error'` (any `event_type`) in the window.
+    pub index_error_count: u64,
+}
+
 #[cfg_attr(feature = "mock", mockall::automock)]
 #[async_trait]
 pub trait VectorStore: Send + Sync {
@@ -88,6 +103,20 @@ pub trait DocStore: Send + Sync {
         path: &DocsPath,
         latest_sha: &CommitSha,
     ) -> Result<u64, DocStoreError>;
+
+    /// Returns the total number of document chunks stored for a given library.
+    ///
+    /// Returns `0` when the library has no indexed documents (not an error).
+    async fn count_documents_by_library(
+        &self,
+        library: &LibraryIdentifier,
+    ) -> Result<u64, DocStoreError>;
+
+    /// Queries `metrics_events` and returns aggregate statistics for the
+    /// most recent `window_hours` hours.  Returns a zeroed `MetricsSummary`
+    /// when no events are found.
+    async fn get_metrics_summary(&self, window_hours: u32)
+    -> Result<MetricsSummary, DocStoreError>;
 }
 
 #[derive(Debug, thiserror::Error)]

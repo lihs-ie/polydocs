@@ -15,7 +15,7 @@ pub trait UnitOfWorkRepositories: Send {
 
 #[allow(clippy::type_complexity)]
 pub trait UnitOfWork: Send + Sync {
-    type Repositories<'a>: UnitOfWorkRepositories + Send + 'a
+    type Repositories<'a>: UnitOfWorkRepositories + Send + Sync + 'a
     where
         Self: 'a;
 

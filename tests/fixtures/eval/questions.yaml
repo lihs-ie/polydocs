@@ -1,0 +1,323 @@
+version: "1.0"
+questions:
+  # ── Next.js (4 questions) ─────────────────────────────────────────────────
+  - id: "Q001"
+    library: "nextjs"
+    query: "How does App Router handle server-side rendering with React Server Components?"
+    expected_top1_doc: "app/building-your-application/rendering/server-components.md"
+    expected_top3_docs:
+      - "app/building-your-application/rendering/server-components.md"
+      - "app/building-your-application/rendering/index.md"
+    staleness_check: false
+    tags:
+      - "app-router"
+      - "server-components"
+      - "rendering"
+
+  - id: "Q002"
+    library: "nextjs"
+    query: "How do Server Actions work in Next.js App Router?"
+    expected_top1_doc: "app/building-your-application/data-fetching/server-actions-and-mutations.md"
+    expected_top3_docs:
+      - "app/building-your-application/data-fetching/server-actions-and-mutations.md"
+      - "app/building-your-application/data-fetching/index.md"
+    staleness_check: false
+    tags:
+      - "app-router"
+      - "server-actions"
+      - "data-fetching"
+
+  - id: "Q003"
+    library: "nextjs"
+    query: "How to configure Turbopack as the default bundler in Next.js?"
+    expected_top1_doc: "architecture/turbopack.md"
+    expected_top3_docs:
+      - "architecture/turbopack.md"
+      - "app/api-reference/next-config-js/turbo.md"
+    staleness_check: false
+    tags:
+      - "turbopack"
+      - "bundler"
+      - "configuration"
+
+  - id: "Q004"
+    library: "nextjs"
+    query: "How to define dynamic routes with catch-all segments in Next.js App Router?"
+    expected_top1_doc: "app/building-your-application/routing/dynamic-routes.md"
+    expected_top3_docs:
+      - "app/building-your-application/routing/dynamic-routes.md"
+      - "app/building-your-application/routing/index.md"
+    staleness_check: false
+    tags:
+      - "app-router"
+      - "routing"
+      - "dynamic-routes"
+
+  # ── FastAPI (4 questions) ─────────────────────────────────────────────────
+  - id: "Q005"
+    library: "fastapi"
+    query: "How to use Annotated with Depends for dependency injection in FastAPI?"
+    expected_top1_doc: "tutorial/dependencies/index.md"
+    expected_top3_docs:
+      - "tutorial/dependencies/index.md"
+      - "tutorial/dependencies/classes-as-dependencies.md"
+    staleness_check: false
+    tags:
+      - "dependencies"
+      - "annotated"
+      - "typing"
+
+  - id: "Q006"
+    library: "fastapi"
+    query: "How to define request body models with Pydantic v2 in FastAPI?"
+    expected_top1_doc: "tutorial/body.md"
+    expected_top3_docs:
+      - "tutorial/body.md"
+      - "tutorial/body-fields.md"
+    staleness_check: false
+    tags:
+      - "pydantic"
+      - "request-body"
+      - "models"
+
+  - id: "Q007"
+    library: "fastapi"
+    query: "How to implement OAuth2 password flow with JWT tokens in FastAPI?"
+    expected_top1_doc: "tutorial/security/oauth2-jwt.md"
+    expected_top3_docs:
+      - "tutorial/security/oauth2-jwt.md"
+      - "tutorial/security/index.md"
+    staleness_check: false
+    tags:
+      - "security"
+      - "oauth2"
+      - "jwt"
+
+  - id: "Q008"
+    library: "fastapi"
+    query: "How to use background tasks for async processing in FastAPI?"
+    expected_top1_doc: "tutorial/background-tasks.md"
+    expected_top3_docs:
+      - "tutorial/background-tasks.md"
+      - "tutorial/concurrency.md"
+    staleness_check: false
+    tags:
+      - "background-tasks"
+      - "async"
+
+  # ── Prisma (4 questions) ──────────────────────────────────────────────────
+  - id: "Q009"
+    library: "prisma"
+    query: "How to define relations in Prisma schema with referential actions?"
+    expected_top1_doc: "concepts/components/prisma-schema/relations/index.mdx"
+    expected_top3_docs:
+      - "concepts/components/prisma-schema/relations/index.mdx"
+      - "concepts/components/prisma-schema/index.mdx"
+    staleness_check: false
+    tags:
+      - "schema"
+      - "relations"
+      - "referential-actions"
+
+  - id: "Q010"
+    library: "prisma"
+    query: "How to run database migrations with Prisma Migrate?"
+    expected_top1_doc: "concepts/components/prisma-migrate/index.mdx"
+    expected_top3_docs:
+      - "concepts/components/prisma-migrate/index.mdx"
+      - "reference/api-reference/command-reference.mdx"
+    staleness_check: false
+    tags:
+      - "migrate"
+      - "migrations"
+      - "database"
+
+  - id: "Q011"
+    library: "prisma"
+    query: "How to use Prisma Client with TypeScript for type-safe database queries?"
+    expected_top1_doc: "concepts/components/prisma-client/index.mdx"
+    expected_top3_docs:
+      - "concepts/components/prisma-client/index.mdx"
+      - "concepts/components/prisma-client/crud.mdx"
+    staleness_check: false
+    tags:
+      - "client"
+      - "typescript"
+      - "type-safety"
+
+  - id: "Q012"
+    library: "prisma"
+    query: "How to implement pagination with cursor-based pagination in Prisma?"
+    expected_top1_doc: "concepts/components/prisma-client/pagination.mdx"
+    expected_top3_docs:
+      - "concepts/components/prisma-client/pagination.mdx"
+      - "concepts/components/prisma-client/crud.mdx"
+    staleness_check: false
+    tags:
+      - "pagination"
+      - "cursor"
+      - "queries"
+
+  # ── Bun (4 questions) ─────────────────────────────────────────────────────
+  - id: "Q013"
+    library: "bun"
+    query: "How does Bun's bundler handle TypeScript and JSX transpilation?"
+    expected_top1_doc: "bundler/index.md"
+    expected_top3_docs:
+      - "bundler/index.md"
+      - "bundler/loaders.md"
+    staleness_check: false
+    tags:
+      - "bundler"
+      - "typescript"
+      - "jsx"
+
+  - id: "Q014"
+    library: "bun"
+    query: "What is the format of Bun's lockfile v3 and how to manage it?"
+    expected_top1_doc: "install/lockfile.md"
+    expected_top3_docs:
+      - "install/lockfile.md"
+      - "install/index.md"
+    staleness_check: false
+    tags:
+      - "package-manager"
+      - "lockfile"
+      - "install"
+
+  - id: "Q015"
+    library: "bun"
+    query: "How to use Bun.serve() to create an HTTP server with WebSocket support?"
+    expected_top1_doc: "api/http.md"
+    expected_top3_docs:
+      - "api/http.md"
+      - "api/websockets.md"
+    staleness_check: false
+    tags:
+      - "http"
+      - "server"
+      - "websocket"
+
+  - id: "Q016"
+    library: "bun"
+    query: "How to run tests with Bun's built-in test runner?"
+    expected_top1_doc: "test/index.md"
+    expected_top3_docs:
+      - "test/index.md"
+      - "test/mocks.md"
+    staleness_check: false
+    tags:
+      - "test"
+      - "test-runner"
+
+  # ── TypeScript (4 questions) ──────────────────────────────────────────────
+  - id: "Q017"
+    library: "typescript"
+    query: "How does the satisfies operator work in TypeScript?"
+    expected_top1_doc: "handbook/2/satisfies-operator.md"
+    expected_top3_docs:
+      - "handbook/2/satisfies-operator.md"
+      - "handbook/2/types-from-types.md"
+    staleness_check: false
+    tags:
+      - "satisfies"
+      - "type-checking"
+
+  - id: "Q018"
+    library: "typescript"
+    query: "How to use infer keyword in conditional types in TypeScript?"
+    expected_top1_doc: "handbook/2/conditional-types.md"
+    expected_top3_docs:
+      - "handbook/2/conditional-types.md"
+      - "handbook/2/types-from-types.md"
+    staleness_check: false
+    tags:
+      - "infer"
+      - "conditional-types"
+
+  - id: "Q019"
+    library: "typescript"
+    query: "How to use template literal types for string manipulation in TypeScript?"
+    expected_top1_doc: "handbook/2/template-literal-types.md"
+    expected_top3_docs:
+      - "handbook/2/template-literal-types.md"
+      - "handbook/2/types-from-types.md"
+    staleness_check: false
+    tags:
+      - "template-literal-types"
+      - "string-types"
+
+  - id: "Q020"
+    library: "typescript"
+    query: "How to use decorators in TypeScript 5.x?"
+    expected_top1_doc: "handbook/decorators.md"
+    expected_top3_docs:
+      - "handbook/decorators.md"
+      - "handbook/2/classes.md"
+    staleness_check: false
+    tags:
+      - "decorators"
+      - "typescript-5"
+
+  # ── Staleness verification questions (5 questions) ────────────────────────
+  # These verify that stale/outdated chunks receive proper staleness warnings.
+  - id: "Q021"
+    library: "nextjs"
+    query: "How to use getServerSideProps in Next.js Pages Router?"
+    expected_top1_doc: "pages/building-your-application/data-fetching/get-server-side-props.md"
+    expected_top3_docs:
+      - "pages/building-your-application/data-fetching/get-server-side-props.md"
+      - "pages/building-your-application/data-fetching/index.md"
+    staleness_check: true
+    tags:
+      - "pages-router"
+      - "getServerSideProps"
+      - "legacy"
+
+  - id: "Q022"
+    library: "bun"
+    query: "How does Bun 0.x lockfile format differ from the current format?"
+    expected_top1_doc: "install/lockfile.md"
+    expected_top3_docs:
+      - "install/lockfile.md"
+    staleness_check: true
+    tags:
+      - "bun-0x"
+      - "lockfile"
+      - "legacy"
+
+  - id: "Q023"
+    library: "prisma"
+    query: "How to use the old Prisma v4 schema syntax for datasource configuration?"
+    expected_top1_doc: "concepts/components/prisma-schema/index.mdx"
+    expected_top3_docs:
+      - "concepts/components/prisma-schema/index.mdx"
+    staleness_check: true
+    tags:
+      - "prisma-v4"
+      - "schema"
+      - "legacy"
+
+  - id: "Q024"
+    library: "fastapi"
+    query: "How to use the deprecated response_model parameter in FastAPI 0.94 or earlier?"
+    expected_top1_doc: "tutorial/response-model.md"
+    expected_top3_docs:
+      - "tutorial/response-model.md"
+    staleness_check: true
+    tags:
+      - "fastapi-0.94"
+      - "response-model"
+      - "legacy"
+
+  - id: "Q025"
+    library: "typescript"
+    query: "How to use TypeScript 4.x project references for monorepo builds?"
+    expected_top1_doc: "handbook/project-references.md"
+    expected_top3_docs:
+      - "handbook/project-references.md"
+    staleness_check: true
+    tags:
+      - "typescript-4x"
+      - "project-references"
+      - "legacy"

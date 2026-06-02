@@ -1,0 +1,9 @@
+identifier: nextjs
+name: "Next.js"
+repo: "https://github.com/vercel/next.js"
+branch: "canary"
+docs_path: "docs"
+base_url: "https://nextjs.org/docs"
+extensions:
+  - md
+  - mdx

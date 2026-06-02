@@ -36,15 +36,6 @@ impl PresetIdentifier {
 pub struct DocumentIdentifier(i64);
 
 impl DocumentIdentifier {
-    pub fn new(value: i64) -> Result<Self, ValidationError> {
-        if value <= 0 {
-            return Err(ValidationError::OutOfRange {
-                field: "DocumentIdentifier".into(),
-            });
-        }
-        Ok(Self(value))
-    }
-
     pub fn as_i64(&self) -> i64 {
         self.0
     }

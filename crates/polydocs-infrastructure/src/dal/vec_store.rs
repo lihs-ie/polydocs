@@ -121,10 +121,7 @@ impl VectorStore for SqliteVecStore {
                     .map_err(map_sqlite_error)?;
                 for row in rows {
                     let (identifier, score) = row.map_err(map_sqlite_error)?;
-                    results.push((
-                        DocumentIdentifier::new(identifier).map_err(map_identifier_error)?,
-                        score,
-                    ));
+                    results.push((DocumentIdentifier::from(identifier), score));
                 }
             }
             None => {
@@ -143,10 +140,7 @@ impl VectorStore for SqliteVecStore {
                     .map_err(map_sqlite_error)?;
                 for row in rows {
                     let (identifier, score) = row.map_err(map_sqlite_error)?;
-                    results.push((
-                        DocumentIdentifier::new(identifier).map_err(map_identifier_error)?,
-                        score,
-                    ));
+                    results.push((DocumentIdentifier::from(identifier), score));
                 }
             }
         }
@@ -211,12 +205,6 @@ fn ensure_embedding_dim(embedding: &Embedding, expected: usize) -> Result<(), Ve
 
 fn embedding_bytes(embedding: &Embedding) -> &[u8] {
     bytemuck::cast_slice(embedding.as_slice())
-}
-
-fn map_identifier_error(error: polydocs_domain::ValidationError) -> VectorStoreError {
-    VectorStoreError::Backend(format!(
-        "invalid document identifier in vector store: {error}"
-    ))
 }
 
 fn map_sqlite_error(error: rusqlite::Error) -> VectorStoreError {

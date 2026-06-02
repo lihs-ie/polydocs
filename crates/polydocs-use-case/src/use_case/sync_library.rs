@@ -1,0 +1,598 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use polydocs_domain::{
+    BaseUrl, Chunk, Chunker, ChunkingService, Cloner, CommitSha, DocStore, DocsPath, Document,
+    DocumentIdentifier, Embedder, Library, LibraryIdentifier, ParsedDocument, ParserError,
+    ParserRegistry, UnitOfWork, UnitOfWorkError, UnitOfWorkRepositories, Url,
+};
+
+use crate::dto::{LibrarySyncResult, SyncLibraryInput, SyncLibraryOutput};
+use crate::error::SyncLibraryUseCaseError;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SyncLibraryUseCase
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// DD-105: Differential re-index use case (UC-005).
+///
+/// Compares `last_synced_sha` against the current remote HEAD.  When they are
+/// equal (and `input.force` is `false`) the call is a no-op.  Otherwise only
+/// the files that changed in the diff are re-indexed; deleted files are removed
+/// from the store.  All DB mutations (write / upsert-library / gc-blame-cache)
+/// are committed in a single `UnitOfWork` transaction.
+///
+/// When the environment variable `POLYDOCS_OFFLINE=1` is set the call fails
+/// immediately with `SyncLibraryUseCaseError::OfflineModeActive`.
+pub struct SyncLibraryUseCase<UoW, ClonePort, ParserReg, EmbedPort, DocStorePort>
+where
+    UoW: UnitOfWork,
+    ClonePort: Cloner,
+    ParserReg: ParserRegistry,
+    EmbedPort: Embedder,
+    DocStorePort: DocStore,
+{
+    unit_of_work: Arc<UoW>,
+    cloner: Arc<ClonePort>,
+    parser_registry: Arc<ParserReg>,
+    embedder: Arc<EmbedPort>,
+    doc_store: Arc<DocStorePort>,
+    chunking_service: ChunkingService,
+    clone_root: PathBuf,
+    offline: bool,
+}
+
+impl<UoW, ClonePort, ParserReg, EmbedPort, DocStorePort>
+    SyncLibraryUseCase<UoW, ClonePort, ParserReg, EmbedPort, DocStorePort>
+where
+    UoW: UnitOfWork,
+    ClonePort: Cloner,
+    ParserReg: ParserRegistry,
+    EmbedPort: Embedder,
+    DocStorePort: DocStore,
+{
+    pub fn new(
+        unit_of_work: Arc<UoW>,
+        cloner: Arc<ClonePort>,
+        parser_registry: Arc<ParserReg>,
+        embedder: Arc<EmbedPort>,
+        doc_store: Arc<DocStorePort>,
+        clone_root: PathBuf,
+    ) -> Self {
+        let offline = std::env::var("POLYDOCS_OFFLINE").as_deref() == Ok("1");
+        Self {
+            unit_of_work,
+            cloner,
+            parser_registry,
+            embedder,
+            doc_store,
+            chunking_service: ChunkingService::default(),
+            clone_root,
+            offline,
+        }
+    }
+
+    /// Override the offline flag for testing without touching the environment.
+    ///
+    /// This method is intentionally `#[cfg(test)]` only so that it does not
+    /// appear in production code.
+    #[cfg(test)]
+    pub fn with_offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
+    }
+
+    /// Execute the sync pipeline for one or all indexed libraries.
+    ///
+    /// # Errors
+    ///
+    /// - `OfflineModeActive` when `POLYDOCS_OFFLINE=1` is set.
+    /// - `NotFound` when `input.library_name` does not match any indexed library.
+    /// - `Network` for remote fetch / diff failures.
+    /// - `Parse` / `Write` / `Transaction` / `Store` for pipeline failures.
+    pub async fn execute(
+        &self,
+        input: SyncLibraryInput,
+    ) -> Result<SyncLibraryOutput, SyncLibraryUseCaseError> {
+        // Fail fast when offline mode is active.
+        if self.offline {
+            return Err(SyncLibraryUseCaseError::OfflineModeActive);
+        }
+
+        let libraries = self.resolve_target_libraries(&input.library_name).await?;
+
+        let mut synced = Vec::with_capacity(libraries.len());
+        for library in libraries {
+            let result = self
+                .sync_one_library(library, input.force, input.no_embed)
+                .await?;
+            synced.push(result);
+        }
+
+        Ok(SyncLibraryOutput {
+            synced_libraries: synced,
+        })
+    }
+
+    // ── private helpers ────────────────────────────────────────────────────
+
+    /// Returns the list of libraries to sync.  When `library_name` is `None`
+    /// all indexed libraries are returned.  When a name is given the library
+    /// must exist or `NotFound` is returned.
+    async fn resolve_target_libraries(
+        &self,
+        library_name: &Option<String>,
+    ) -> Result<Vec<Library>, SyncLibraryUseCaseError> {
+        match library_name {
+            None => {
+                let libraries = self.doc_store.list_libraries().await?;
+                Ok(libraries)
+            }
+            Some(name) => {
+                let identifier = LibraryIdentifier::new(name)
+                    .map_err(|_| SyncLibraryUseCaseError::NotFound { name: name.clone() })?;
+                let library = self
+                    .doc_store
+                    .get_library(&identifier)
+                    .await?
+                    .ok_or_else(|| SyncLibraryUseCaseError::NotFound { name: name.clone() })?;
+                Ok(vec![library])
+            }
+        }
+    }
+
+    /// Run the full sync pipeline for a single library.
+    async fn sync_one_library(
+        &self,
+        library: Library,
+        force: bool,
+        no_embed: bool,
+    ) -> Result<LibrarySyncResult, SyncLibraryUseCaseError> {
+        let start = Instant::now();
+        let library_name = library.name.as_str().to_string();
+
+        // Step 1: Fetch remote HEAD (transaction-external I/O)
+        let new_sha = self
+            .cloner
+            .fetch_head_sha(&library.repo, &library.branch)
+            .await?;
+
+        // Step 2: no-op check
+        if !force {
+            if let Some(ref last_sha) = library.last_synced_sha {
+                if last_sha == &new_sha {
+                    return Ok(LibrarySyncResult {
+                        library: library_name,
+                        changed_file_count: 0,
+                        added_chunk_count: 0,
+                        removed_chunk_count: 0,
+                        new_sha: new_sha.as_str().to_string(),
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                    });
+                }
+            }
+        }
+
+        // Step 3: Get changed paths via docs_path-filtered diff (or all files on
+        //         full rebuild / first sync).
+        let repo_path = self.clone_root.join(library.identifier.as_str());
+        let changed_paths = self
+            .get_changed_paths(&library, &repo_path, &new_sha, force)
+            .await?;
+
+        // Determine deleted vs. modified/added paths.
+        let docs_dir = repo_path.join(library.docs_path.as_str());
+        let (existing_paths, deleted_paths) = partition_changed_paths(&changed_paths, &docs_dir);
+
+        let deleted_count = deleted_paths.len() as i64;
+
+        // Step 4: Parse + Chunk + Embed changed files (transaction-external CPU/I/O)
+        let extensions = default_extensions();
+        let parsed_files =
+            collect_and_parse_files(&docs_dir, &extensions, self.parser_registry.as_ref()).await?;
+
+        // Filter to only the files that changed.
+        let changed_set: std::collections::HashSet<&str> =
+            existing_paths.iter().map(|p| p.as_str()).collect();
+
+        let filtered_parsed: Vec<(DocsPath, ParsedDocument)> = parsed_files
+            .into_iter()
+            .filter(|(path, _)| changed_set.contains(path.as_str()))
+            .collect();
+
+        let chunks_per_file: Vec<(DocsPath, Vec<Chunk>)> = filtered_parsed
+            .iter()
+            .filter_map(|(path, parsed)| {
+                let chunks =
+                    match <ChunkingService as Chunker>::chunk(&self.chunking_service, parsed, path)
+                    {
+                        Ok(chunks) => chunks,
+                        Err(error) => {
+                            eprintln!("warn: chunking failed for {}: {error}", path.as_str());
+                            return None;
+                        }
+                    };
+                if chunks.is_empty() {
+                    return None;
+                }
+                Some((path.clone(), chunks))
+            })
+            .collect();
+
+        let documents = if no_embed {
+            build_documents_without_embed(
+                &chunks_per_file,
+                &library.identifier,
+                &library.base_url,
+                &library.docs_path,
+            )?
+        } else {
+            build_documents_with_embed(
+                &chunks_per_file,
+                &library.identifier,
+                &library.base_url,
+                &library.docs_path,
+                self.embedder.as_ref(),
+            )
+            .await?
+        };
+
+        let added_chunk_count = documents.len() as i64;
+        let changed_file_count = chunks_per_file.len() as u64 + deleted_paths.len() as u64;
+
+        // Step 5: Commit all mutations in a single UoW transaction.
+        let mut updated_library = library.clone();
+        updated_library.update_synced_sha(new_sha.clone(), chrono::Utc::now());
+
+        let library_identifier = library.identifier.clone();
+        let new_sha_str = new_sha.as_str().to_string();
+
+        self.unit_of_work
+            .execute(Box::new(move |repos| {
+                Box::pin(async move {
+                    // Write new/updated documents.
+                    repos
+                        .writer()
+                        .write_documents(&library_identifier, &documents)
+                        .await
+                        .map_err(|error| UnitOfWorkError::Operation(error.to_string()))?;
+
+                    // Remove chunks for deleted files.
+                    for path in &deleted_paths {
+                        repos
+                            .writer()
+                            .delete_documents_by_path(&library_identifier, path)
+                            .await
+                            .map_err(|error| UnitOfWorkError::Operation(error.to_string()))?;
+                    }
+
+                    // Update last_synced_sha on the library record.
+                    repos
+                        .doc_store()
+                        .upsert_library(&updated_library)
+                        .await
+                        .map_err(|error| UnitOfWorkError::Operation(error.to_string()))?;
+
+                    // GC blame_cache for all changed (existing) paths.
+                    let new_commit_sha = CommitSha::new(&new_sha_str)
+                        .map_err(|error| UnitOfWorkError::Operation(error.to_string()))?;
+                    for path in &existing_paths {
+                        repos
+                            .doc_store()
+                            .gc_blame_cache(&library_identifier, path, &new_commit_sha)
+                            .await
+                            .map_err(|error| UnitOfWorkError::Operation(error.to_string()))?;
+                    }
+
+                    Ok(())
+                })
+            }))
+            .await?;
+
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+
+        Ok(LibrarySyncResult {
+            library: library_name,
+            changed_file_count,
+            added_chunk_count,
+            removed_chunk_count: -deleted_count,
+            new_sha: new_sha.as_str().to_string(),
+            elapsed_ms,
+        })
+    }
+
+    /// Returns the changed `DocsPath` list for a library.
+    ///
+    /// When `force` is `true` or no `last_synced_sha` exists, the entire docs
+    /// directory is treated as changed (all files are re-indexed).  Otherwise
+    /// `Cloner::diff_paths` is used to obtain only the changed subset.
+    async fn get_changed_paths(
+        &self,
+        library: &Library,
+        repo_path: &std::path::Path,
+        new_sha: &CommitSha,
+        force: bool,
+    ) -> Result<Vec<DocsPath>, SyncLibraryUseCaseError> {
+        if force || library.last_synced_sha.is_none() {
+            // Full rebuild: collect all files under docs_path.
+            let docs_dir = repo_path.join(library.docs_path.as_str());
+            let all_files =
+                collect_docs_paths(&docs_dir, &default_extensions(), &library.docs_path);
+            return Ok(all_files);
+        }
+
+        let old_sha = library.last_synced_sha.as_ref().unwrap();
+        let changed = self
+            .cloner
+            .diff_paths(repo_path, old_sha, new_sha, &library.docs_path)
+            .await?;
+
+        Ok(changed)
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// File-system helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn default_extensions() -> Vec<String> {
+    vec![
+        "md".to_string(),
+        "mdx".to_string(),
+        "rst".to_string(),
+        "adoc".to_string(),
+        "lhs".to_string(),
+    ]
+}
+
+/// Partitions changed paths into (existing, deleted) by checking the filesystem.
+fn partition_changed_paths(
+    changed_paths: &[DocsPath],
+    docs_dir: &std::path::Path,
+) -> (Vec<DocsPath>, Vec<DocsPath>) {
+    let mut existing = Vec::new();
+    let mut deleted = Vec::new();
+
+    for path in changed_paths {
+        let full_path = docs_dir.join(path.as_str());
+        if full_path.exists() {
+            existing.push(path.clone());
+        } else {
+            deleted.push(path.clone());
+        }
+    }
+
+    (existing, deleted)
+}
+
+/// Recursively collects all `DocsPath` values under `docs_dir` filtered by extension.
+fn collect_docs_paths(
+    docs_dir: &std::path::Path,
+    extensions: &[String],
+    prefix: &DocsPath,
+) -> Vec<DocsPath> {
+    let mut result = Vec::new();
+    if !docs_dir.is_dir() {
+        return result;
+    }
+    let Ok(entries) = std::fs::read_dir(docs_dir) else {
+        return result;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let dir_name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            let sub_prefix_str = format!("{}/{}", prefix.as_str(), dir_name);
+            if let Ok(sub_prefix) = DocsPath::new(&sub_prefix_str) {
+                result.extend(collect_docs_paths(&path, extensions, &sub_prefix));
+            }
+        } else if let Some(ext) = path.extension().and_then(|os| os.to_str()) {
+            if extensions.iter().any(|allowed| allowed == ext) {
+                let file_name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                let full = format!("{}/{}", prefix.as_str(), file_name);
+                if let Ok(docs_path) = DocsPath::new(&full) {
+                    result.push(docs_path);
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Walks `docs_dir`, filters by `extensions`, and parses each file.
+async fn collect_and_parse_files(
+    docs_dir: &std::path::Path,
+    extensions: &[String],
+    parser_registry: &dyn ParserRegistry,
+) -> Result<Vec<(DocsPath, ParsedDocument)>, SyncLibraryUseCaseError> {
+    let mut results = Vec::new();
+
+    let entry_paths = collect_files_recursive(docs_dir, extensions);
+
+    for entry_path in entry_paths {
+        let extension = entry_path
+            .extension()
+            .and_then(|os_str| os_str.to_str())
+            .unwrap_or("");
+
+        let Some(parser) = parser_registry.get_parser(extension) else {
+            continue;
+        };
+
+        let relative_path = entry_path
+            .strip_prefix(docs_dir)
+            .unwrap_or(&entry_path)
+            .to_string_lossy()
+            .to_string();
+
+        let docs_path =
+            DocsPath::new(&relative_path).map_err(|error| SyncLibraryUseCaseError::Validation {
+                reason: format!("invalid path '{relative_path}': {error}"),
+            })?;
+
+        let content = std::fs::read_to_string(&entry_path).map_err(|error| {
+            SyncLibraryUseCaseError::Validation {
+                reason: format!("cannot read file '{}': {error}", entry_path.display()),
+            }
+        })?;
+
+        let parsed = parser
+            .parse(&content, &docs_path)
+            .await
+            .map_err(|error: ParserError| SyncLibraryUseCaseError::Parse(error))?;
+
+        results.push((docs_path, parsed));
+    }
+
+    Ok(results)
+}
+
+/// Recursively collects absolute file paths filtered by extension.
+fn collect_files_recursive(
+    root: &std::path::Path,
+    extensions: &[String],
+) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    if !root.is_dir() {
+        return files;
+    }
+    let Ok(read_dir) = std::fs::read_dir(root) else {
+        return files;
+    };
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files.extend(collect_files_recursive(&path, extensions));
+        } else if let Some(extension) = path.extension().and_then(|os_str| os_str.to_str()) {
+            if extensions.iter().any(|allowed| allowed == extension) {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Document builder helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn build_documents_without_embed(
+    chunks_per_file: &[(DocsPath, Vec<Chunk>)],
+    library_identifier: &LibraryIdentifier,
+    base_url: &BaseUrl,
+    docs_path: &DocsPath,
+) -> Result<Vec<Document>, SyncLibraryUseCaseError> {
+    let mut documents = Vec::new();
+    let mut sequential_identifier: i64 = 1;
+
+    for (file_path, chunks) in chunks_per_file {
+        for chunk in chunks {
+            let document_url = build_document_url(base_url, docs_path, file_path);
+            let document = Document::new(
+                DocumentIdentifier::from(sequential_identifier),
+                library_identifier.clone(),
+                file_path.clone(),
+                chunk.chunk_index,
+                chunk.title.clone(),
+                chunk.content.clone(),
+                document_url,
+                chunk.line_start,
+                chunk.line_end,
+                chrono::Utc::now(),
+                chunk.function_signatures.clone(),
+                None,
+            );
+            documents.push(document);
+            sequential_identifier += 1;
+        }
+    }
+
+    Ok(documents)
+}
+
+async fn build_documents_with_embed(
+    chunks_per_file: &[(DocsPath, Vec<Chunk>)],
+    library_identifier: &LibraryIdentifier,
+    base_url: &BaseUrl,
+    docs_path: &DocsPath,
+    embedder: &dyn Embedder,
+) -> Result<Vec<Document>, SyncLibraryUseCaseError> {
+    let chunk_contents: Vec<&str> = chunks_per_file
+        .iter()
+        .flat_map(|(_, chunks)| chunks.iter().map(|chunk| chunk.content.as_str()))
+        .collect();
+
+    let embeddings = if chunk_contents.is_empty() {
+        vec![]
+    } else {
+        embedder
+            .embed_batch(&chunk_contents)
+            .await
+            .map_err(|error| SyncLibraryUseCaseError::Validation {
+                reason: format!("embedding failed: {error}"),
+            })?
+    };
+
+    let mut documents = Vec::new();
+    let mut sequential_identifier: i64 = 1;
+    let mut embedding_index = 0;
+
+    for (file_path, chunks) in chunks_per_file {
+        for chunk in chunks {
+            let embedding = embeddings.get(embedding_index).cloned();
+            embedding_index += 1;
+
+            let document_url = build_document_url(base_url, docs_path, file_path);
+            let document = Document::new(
+                DocumentIdentifier::from(sequential_identifier),
+                library_identifier.clone(),
+                file_path.clone(),
+                chunk.chunk_index,
+                chunk.title.clone(),
+                chunk.content.clone(),
+                document_url,
+                chunk.line_start,
+                chunk.line_end,
+                chrono::Utc::now(),
+                chunk.function_signatures.clone(),
+                embedding,
+            );
+            documents.push(document);
+            sequential_identifier += 1;
+        }
+    }
+
+    Ok(documents)
+}
+
+/// Constructs a `Url` for a document by appending the file path to the base URL.
+fn build_document_url(base_url: &BaseUrl, docs_path: &DocsPath, file_path: &DocsPath) -> Url {
+    let relative = file_path
+        .as_str()
+        .strip_prefix(docs_path.as_str())
+        .unwrap_or(file_path.as_str())
+        .trim_start_matches('/');
+
+    let without_extension = if let Some(position) = relative.rfind('.') {
+        &relative[..position]
+    } else {
+        relative
+    };
+
+    let full_url = format!(
+        "{}/{}",
+        base_url.as_str().trim_end_matches('/'),
+        without_extension
+    );
+
+    Url::new(&full_url).unwrap_or_else(|_| Url::new(base_url.as_str()).unwrap_or_default())
+}

@@ -74,15 +74,15 @@ async fn vector_upsert_search_update_and_delete_round_trip() {
     .await;
 
     store
-        .upsert(DocumentIdentifier::new(1).unwrap(), &embedding(0.0))
+        .upsert(DocumentIdentifier::from(1), &embedding(0.0))
         .await
         .unwrap();
     store
-        .upsert(DocumentIdentifier::new(2).unwrap(), &embedding(2.0))
+        .upsert(DocumentIdentifier::from(2), &embedding(2.0))
         .await
         .unwrap();
     store
-        .upsert(DocumentIdentifier::new(3).unwrap(), &embedding(4.0))
+        .upsert(DocumentIdentifier::from(3), &embedding(4.0))
         .await
         .unwrap();
 
@@ -92,31 +92,25 @@ async fn vector_upsert_search_update_and_delete_round_trip() {
             .iter()
             .map(|(identifier, _)| *identifier)
             .collect::<Vec<_>>(),
-        vec![
-            DocumentIdentifier::new(1).unwrap(),
-            DocumentIdentifier::new(2).unwrap()
-        ]
+        vec![DocumentIdentifier::from(1), DocumentIdentifier::from(2)]
     );
     assert!(initial[0].1 <= initial[1].1);
 
     store
-        .upsert(DocumentIdentifier::new(2).unwrap(), &embedding(0.05))
+        .upsert(DocumentIdentifier::from(2), &embedding(0.05))
         .await
         .unwrap();
     let updated = store.search(&embedding(0.0), None, 3).await.unwrap();
-    assert_eq!(updated[0].0, DocumentIdentifier::new(1).unwrap());
-    assert_eq!(updated[1].0, DocumentIdentifier::new(2).unwrap());
+    assert_eq!(updated[0].0, DocumentIdentifier::from(1));
+    assert_eq!(updated[1].0, DocumentIdentifier::from(2));
 
-    store
-        .delete(DocumentIdentifier::new(1).unwrap())
-        .await
-        .unwrap();
+    store.delete(DocumentIdentifier::from(1)).await.unwrap();
     let after_delete = store.search(&embedding(0.0), None, 3).await.unwrap();
-    assert_eq!(after_delete[0].0, DocumentIdentifier::new(2).unwrap());
+    assert_eq!(after_delete[0].0, DocumentIdentifier::from(2));
     assert!(
         after_delete
             .iter()
-            .all(|(identifier, _)| *identifier != DocumentIdentifier::new(1).unwrap())
+            .all(|(identifier, _)| *identifier != DocumentIdentifier::from(1))
     );
 }
 
@@ -134,15 +128,15 @@ async fn vector_search_filters_and_deletes_by_library() {
     .await;
 
     store
-        .upsert(DocumentIdentifier::new(1).unwrap(), &embedding(0.2))
+        .upsert(DocumentIdentifier::from(1), &embedding(0.2))
         .await
         .unwrap();
     store
-        .upsert(DocumentIdentifier::new(2).unwrap(), &embedding(0.4))
+        .upsert(DocumentIdentifier::from(2), &embedding(0.4))
         .await
         .unwrap();
     store
-        .upsert(DocumentIdentifier::new(3).unwrap(), &embedding(0.0))
+        .upsert(DocumentIdentifier::from(3), &embedding(0.0))
         .await
         .unwrap();
 
@@ -156,18 +150,12 @@ async fn vector_search_filters_and_deletes_by_library() {
             .iter()
             .map(|(identifier, _)| *identifier)
             .collect::<Vec<_>>(),
-        vec![
-            DocumentIdentifier::new(1).unwrap(),
-            DocumentIdentifier::new(2).unwrap()
-        ]
+        vec![DocumentIdentifier::from(1), DocumentIdentifier::from(2)]
     );
 
     store.delete_by_library(&nextjs).await.unwrap();
     let after_delete = store.search(&embedding(0.0), None, 10).await.unwrap();
-    assert_eq!(
-        after_delete,
-        vec![(DocumentIdentifier::new(3).unwrap(), 0.0)]
-    );
+    assert_eq!(after_delete, vec![(DocumentIdentifier::from(3), 0.0)]);
 }
 
 #[tokio::test]
@@ -194,7 +182,7 @@ async fn vector_store_error_paths_are_classified() {
         .unwrap();
     }
     let mismatch = store
-        .upsert(DocumentIdentifier::new(1).unwrap(), &embedding(0.0))
+        .upsert(DocumentIdentifier::from(1), &embedding(0.0))
         .await
         .unwrap_err();
     assert!(matches!(
@@ -206,7 +194,7 @@ async fn vector_store_error_paths_are_classified() {
     ));
 
     let missing = store
-        .upsert(DocumentIdentifier::new(999).unwrap(), &embedding(0.0))
+        .upsert(DocumentIdentifier::from(999), &embedding(0.0))
         .await
         .unwrap_err();
     assert!(matches!(missing, VectorStoreError::Backend(_)));
@@ -214,7 +202,7 @@ async fn vector_store_error_paths_are_classified() {
     let unavailable = SqliteVecStore::unavailable(connection);
     assert!(matches!(
         unavailable
-            .upsert(DocumentIdentifier::new(1).unwrap(), &embedding(0.0))
+            .upsert(DocumentIdentifier::from(1), &embedding(0.0))
             .await
             .unwrap_err(),
         VectorStoreError::Unavailable
@@ -228,7 +216,7 @@ async fn vector_store_error_paths_are_classified() {
     ));
     assert!(matches!(
         unavailable
-            .delete(DocumentIdentifier::new(1).unwrap())
+            .delete(DocumentIdentifier::from(1))
             .await
             .unwrap_err(),
         VectorStoreError::Unavailable

@@ -1,0 +1,167 @@
+use std::sync::Arc;
+
+use chrono::Utc;
+use polydocs_domain::{DocStore, StalenessThresholds};
+
+use crate::dto::{LibrarySummaryItem, ListLibrariesInput, ListLibrariesOutput};
+use crate::error::ListLibrariesUseCaseError;
+
+/// DD-104: ListLibrariesUseCase (UC-004 / UC-010).
+///
+/// Lists all indexed libraries enriched with:
+/// - `chunk_count` — number of indexed document chunks.
+/// - `last_indexed` — ISO 8601 timestamp of the last sync.
+/// - `commits_behind` — remote commits not yet reflected in the index (0 when
+///   unknown; GitClient calls happen in Sync, not List).
+/// - `oldest_age_days` — staleness of the oldest chunk in the library.
+///
+/// When `commits_behind > 0`, the CLI presentation layer is expected to print
+/// the hint: `Run 'polydocs sync <lib>' to update.`  (DoD requirement).
+pub struct ListLibrariesUseCase<DocStorePort>
+where
+    DocStorePort: DocStore,
+{
+    doc_store: Arc<DocStorePort>,
+    /// Retained for future use in `oldest_age_days` computation per library.
+    #[allow(dead_code)]
+    staleness_thresholds: StalenessThresholds,
+}
+
+impl<DocStorePort> ListLibrariesUseCase<DocStorePort>
+where
+    DocStorePort: DocStore,
+{
+    pub fn new(doc_store: Arc<DocStorePort>) -> Self {
+        Self {
+            doc_store,
+            staleness_thresholds: StalenessThresholds::default(),
+        }
+    }
+
+    pub fn with_thresholds(doc_store: Arc<DocStorePort>, thresholds: StalenessThresholds) -> Self {
+        Self {
+            doc_store,
+            staleness_thresholds: thresholds,
+        }
+    }
+
+    /// Returns all indexed libraries with freshness metadata.
+    ///
+    /// `commits_behind` is always `0` in v1 because comparing remote HEAD
+    /// requires network access; the Sync use case updates `last_synced_sha`
+    /// after each pull.
+    pub async fn execute(
+        &self,
+        _input: ListLibrariesInput,
+    ) -> Result<ListLibrariesOutput, ListLibrariesUseCaseError> {
+        let libraries = self.doc_store.list_libraries().await?;
+        let now = Utc::now();
+
+        let mut items = Vec::with_capacity(libraries.len());
+        for library in &libraries {
+            let chunk_count = self
+                .doc_store
+                .count_documents_by_library(&library.identifier)
+                .await?;
+
+            let last_indexed = library.last_synced_at.map(|dt| dt.to_rfc3339());
+
+            // `oldest_age_days` derives from `last_synced_at` as a proxy
+            // (the actual oldest document age requires fetching all documents,
+            // which would be too expensive for a list operation).
+            let oldest_age_days = library
+                .last_synced_at
+                .map(|dt| (now - dt).num_days().max(0) as u64);
+
+            // `commits_behind` defaults to 0 in v1; updated by `SyncLibraryUseCase`.
+            let commits_behind: u64 = 0;
+
+            items.push(LibrarySummaryItem {
+                name: library.identifier.as_str().to_string(),
+                version: None,
+                chunk_count,
+                last_indexed,
+                commits_behind,
+                oldest_age_days,
+            });
+        }
+
+        Ok(ListLibrariesOutput { libraries: items })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use polydocs_domain::{
+        BaseUrl, DocsPath, Library, LibraryIdentifier, LibraryName,
+        port::{DocStoreError, MockDocStore},
+    };
+
+    use super::*;
+    use crate::dto::ListLibrariesInput;
+
+    fn make_library(name: &str) -> Library {
+        Library::new(
+            LibraryIdentifier::new(name).unwrap(),
+            LibraryName::new(name).unwrap(),
+            BaseUrl::new("https://github.com/example/repo").unwrap(),
+            "main".to_string(),
+            DocsPath::new("docs").unwrap(),
+            BaseUrl::new("https://example.com").unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn returns_empty_list_when_no_libraries() {
+        let mut doc_store = MockDocStore::new();
+        doc_store.expect_list_libraries().returning(|| Ok(vec![]));
+
+        let use_case = ListLibrariesUseCase::new(Arc::new(doc_store));
+        let output = use_case
+            .execute(ListLibrariesInput::default())
+            .await
+            .unwrap();
+
+        assert!(output.libraries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn returns_library_with_chunk_count() {
+        let library = make_library("tokio");
+
+        let mut doc_store = MockDocStore::new();
+        doc_store
+            .expect_list_libraries()
+            .returning(move || Ok(vec![library.clone()]));
+        doc_store
+            .expect_count_documents_by_library()
+            .returning(|_| Ok(42));
+
+        let use_case = ListLibrariesUseCase::new(Arc::new(doc_store));
+        let output = use_case
+            .execute(ListLibrariesInput::default())
+            .await
+            .unwrap();
+
+        assert_eq!(output.libraries.len(), 1);
+        let item = &output.libraries[0];
+        assert_eq!(item.name, "tokio");
+        assert_eq!(item.chunk_count, 42);
+        assert_eq!(item.commits_behind, 0);
+    }
+
+    #[tokio::test]
+    async fn propagates_doc_store_error() {
+        let mut doc_store = MockDocStore::new();
+        doc_store
+            .expect_list_libraries()
+            .returning(|| Err(DocStoreError::Sqlite("disk full".to_string())));
+
+        let use_case = ListLibrariesUseCase::new(Arc::new(doc_store));
+        let result = use_case.execute(ListLibrariesInput::default()).await;
+
+        assert!(result.is_err());
+    }
+}

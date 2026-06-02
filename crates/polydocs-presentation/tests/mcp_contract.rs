@@ -1,7 +1,7 @@
 use polydocs_presentation::mcp::{
     contract::{
-        MCP_PROTOCOL_VERSION, READ_MAX_BYTES, SEARCH_MAX_LIMIT, TOOL_LIST_LIBRARIES, TOOL_READ,
-        TOOL_SEARCH, tool_definitions,
+        MCP_PROTOCOL_VERSION, SEARCH_MAX_LIMIT, TOOL_LIST_LIBRARIES, TOOL_READ, TOOL_SEARCH,
+        tool_definitions,
     },
     error::{McpErrorKind, map_error},
     format::render_chunk_content,
@@ -72,9 +72,11 @@ fn read_and_list_schemas_are_token_conscious() {
         read["inputSchema"]["properties"]["chunk_index"]["minimum"],
         0
     );
-    assert_eq!(
-        read["inputSchema"]["properties"]["max_bytes"]["maximum"],
-        READ_MAX_BYTES
+    // max_bytes must not be present in the inputSchema
+    assert!(
+        read["inputSchema"]["properties"].get("max_bytes").is_none()
+            || read["inputSchema"]["properties"]["max_bytes"].is_null(),
+        "max_bytes must be removed from inputSchema"
     );
     assert_eq!(list["inputSchema"]["properties"], json!({}));
     assert_eq!(list["inputSchema"]["additionalProperties"], false);
@@ -261,6 +263,41 @@ async fn server_returns_tool_payload_as_single_json_text_content() {
     let payload: Value = serde_json::from_str(text).expect("JSON text content");
     assert_eq!(payload["results"][0]["library"], "nextjs");
     assert_eq!(response["result"]["content"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn max_bytes_argument_is_rejected_as_unknown() {
+    let server = PolydocsMcpServer::new(InMemoryBackend::default());
+    let response = server
+        .handle_json_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "read",
+                "arguments": { "doc_id": 1, "max_bytes": 1024 }
+            }
+        }))
+        .await;
+    assert_eq!(
+        response["error"]["code"], -32602,
+        "max_bytes should be rejected as an unknown argument: {response}"
+    );
+}
+
+#[test]
+fn read_output_schema_chunk_count_minimum_is_1() {
+    let tools = tool_definitions();
+    let read = tools
+        .iter()
+        .find(|tool| tool["name"] == TOOL_READ)
+        .expect("read tool");
+    let chunk_count_minimum = &read["outputSchema"]["properties"]["chunk_count"]["minimum"];
+    assert_eq!(
+        chunk_count_minimum.as_u64(),
+        Some(1),
+        "chunk_count minimum should be 1, got: {chunk_count_minimum}"
+    );
 }
 
 #[tokio::test]
