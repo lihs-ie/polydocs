@@ -1,0 +1,12 @@
+= Rust Example
+
+A code example using source block.
+
+[source,rust]
+----
+fn main() {
+    println!("Hello, world!");
+}
+----
+
+End of document.

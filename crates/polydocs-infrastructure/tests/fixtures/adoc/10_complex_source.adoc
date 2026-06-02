@@ -1,0 +1,33 @@
+= Complex Source Example
+
+A document with multiple source blocks in different languages.
+
+== Rust Code
+
+[source,rust]
+----
+use std::collections::HashMap;
+
+fn count_words(text: &str) -> HashMap<&str, usize> {
+    let mut counts = HashMap::new();
+    for word in text.split_whitespace() {
+        *counts.entry(word).or_insert(0) += 1;
+    }
+    counts
+}
+----
+
+== Python Code
+
+[source,python]
+----
+def count_words(text):
+    return {word: text.count(word) for word in text.split()}
+----
+
+== No Language Block
+
+----
+plain text block
+no language specified
+----

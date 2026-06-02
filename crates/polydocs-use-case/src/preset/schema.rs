@@ -34,5 +34,46 @@ pub struct PresetSchema {
 }
 
 fn default_extensions() -> Vec<String> {
-    vec!["md".to_string(), "mdx".to_string()]
+    vec![
+        "md".to_string(),
+        "mdx".to_string(),
+        "rst".to_string(),
+        "adoc".to_string(),
+        "lhs".to_string(),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_extensions_includes_rst_and_adoc_and_lhs() {
+        let extensions = default_extensions();
+        assert!(
+            extensions.contains(&"rst".to_string()),
+            "default_extensions must include rst, got: {extensions:?}"
+        );
+        assert!(
+            extensions.contains(&"adoc".to_string()),
+            "default_extensions must include adoc, got: {extensions:?}"
+        );
+        assert!(
+            extensions.contains(&"lhs".to_string()),
+            "default_extensions must include lhs, got: {extensions:?}"
+        );
+        assert!(
+            extensions.contains(&"md".to_string()),
+            "default_extensions must still include md, got: {extensions:?}"
+        );
+        assert!(
+            extensions.contains(&"mdx".to_string()),
+            "default_extensions must still include mdx, got: {extensions:?}"
+        );
+        assert_eq!(
+            extensions.len(),
+            5,
+            "default_extensions should have exactly 5 entries, got: {extensions:?}"
+        );
+    }
 }
