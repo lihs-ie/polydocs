@@ -73,6 +73,10 @@ pub struct AddLibraryInput {
 pub struct AddLibraryOutput {
     pub library_identifier: String,
     pub indexed_doc_count: u64,
+    /// Number of source files skipped during indexing (oversized / non-UTF8 /
+    /// binary / invalid-path / parser-rejecting). A non-zero value means the
+    /// library was indexed in a soft-degraded mode rather than aborting.
+    pub skipped_file_count: u64,
     pub elapsed_ms: u64,
 }
 
@@ -102,6 +106,11 @@ pub struct LibrarySyncResult {
     pub added_chunk_count: i64,
     pub removed_chunk_count: i64,
     pub new_sha: String,
+    /// Number of source files skipped during this sync (oversized / non-UTF8 /
+    /// binary / invalid-path / parser-rejecting). A skipped file that was part
+    /// of the diff silently drops out of `changed_file_count`; this field
+    /// disambiguates that case for reconciliation.
+    pub skipped_file_count: u64,
     pub elapsed_ms: u64,
 }
 

@@ -25,6 +25,15 @@ const TOKENIZER_FILE_NAME: &str = "tokenizer.json";
 /// Maximum sequence length for the BERT tokenizer.
 const MAX_SEQUENCE_LENGTH: usize = 512;
 
+/// Maximum number of texts processed in a single BERT forward pass.
+///
+/// `embed_batch` splits its input into windows of this size so the peak tensor
+/// is `(EMBED_SUB_BATCH_SIZE x MAX_SEQUENCE_LENGTH)` instead of
+/// `(N_chunks x MAX_SEQUENCE_LENGTH)`. This caps peak memory / avoids OOM and
+/// throughput collapse on large corpora (REQ-NF-003) while producing identical
+/// per-input vectors and preserving input order.
+const EMBED_SUB_BATCH_SIZE: usize = 48;
+
 /// Infrastructure implementation of `Embedder` using candle-core and all-MiniLM-L6-v2.
 ///
 /// Thread-safe: model and tokenizer are wrapped in `Arc` and `CandleEmbedder` is `Send + Sync`.
@@ -202,6 +211,38 @@ impl CandleEmbedder {
             })
             .collect()
     }
+
+    /// Runs inference over `texts` in windows of [`EMBED_SUB_BATCH_SIZE`],
+    /// delegating each window to `run_window` and concatenating the per-window
+    /// results in order.
+    ///
+    /// The output is byte-for-byte identical to a single `run_window` call over
+    /// all `texts` (each text is tokenized/padded independently, and windows do
+    /// not interact), but `run_window` never sees more than
+    /// `EMBED_SUB_BATCH_SIZE` texts at once, so the peak tensor never exceeds
+    /// `(EMBED_SUB_BATCH_SIZE x MAX_SEQUENCE_LENGTH)`. Order is preserved:
+    /// embedding `i` still maps to `texts[i]`.
+    ///
+    /// `run_window` is injected so the windowing/concat/order boundary is unit
+    /// testable with a stub (no model, no 80 MB download); production wraps
+    /// [`Self::run_batch_inference`].
+    fn run_inference_sub_batched<F>(
+        texts: &[&str],
+        mut run_window: F,
+    ) -> Result<Vec<Embedding>, EmbedderError>
+    where
+        F: FnMut(&[&str]) -> Result<Vec<Embedding>, EmbedderError>,
+    {
+        if texts.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let mut out = Vec::with_capacity(texts.len());
+        for window in texts.chunks(EMBED_SUB_BATCH_SIZE) {
+            out.extend(run_window(window)?);
+        }
+        Ok(out)
+    }
 }
 
 #[async_trait]
@@ -245,7 +286,9 @@ impl Embedder for CandleEmbedder {
 
         tokio::task::spawn_blocking(move || {
             let text_refs: Vec<&str> = owned_texts.iter().map(String::as_str).collect();
-            Self::run_batch_inference(&weights, &tokenizer, &config, &device, &text_refs)
+            Self::run_inference_sub_batched(&text_refs, |window| {
+                Self::run_batch_inference(&weights, &tokenizer, &config, &device, window)
+            })
         })
         .await
         .map_err(|join_error| EmbedderError::InferenceFailed(join_error.to_string()))?
@@ -292,6 +335,105 @@ mod tests {
         let embedder = NullEmbedder;
         let result = embedder.embed_batch(&[]).await;
         assert!(matches!(result, Err(EmbedderError::Unavailable)));
+    }
+
+    /// Builds a 384-dim `Embedding` that encodes `value` in its first element so
+    /// the input→output mapping can be decoded back in tests.
+    fn encode_index_embedding(value: usize) -> Embedding {
+        let mut vector = vec![0.0f32; Embedding::DIM];
+        vector[0] = value as f32;
+        Embedding::new(vector).expect("384-dim vector must be valid")
+    }
+
+    /// Drives the real `run_inference_sub_batched` across the 48/48/4 window
+    /// boundary with a stub per-window closure (no model, no 80 MB download).
+    ///
+    /// The stub parses each window text as its index and returns an embedding
+    /// encoding that index; the test then asserts:
+    /// - count: 100 inputs → 100 embeddings,
+    /// - order/concat: `out[i]` decodes back to input `i` across all windows,
+    /// - windowing: no window exceeds `EMBED_SUB_BATCH_SIZE`, and the windows
+    ///   observed are exactly `[48, 48, 4]` (proving non-multiple lengths
+    ///   concatenate and nothing is dropped or reordered).
+    ///
+    /// This exercises `run_inference_sub_batched` itself, so a dropped window,
+    /// reversed concat, mis-sized `EMBED_SUB_BATCH_SIZE`, or early return on
+    /// non-empty input would fail the test.
+    #[test]
+    fn sub_batched_preserves_count_and_order() {
+        let inputs: Vec<String> = (0..100).map(|index| index.to_string()).collect();
+        let input_refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+
+        let mut observed_window_sizes = Vec::new();
+        let out = CandleEmbedder::run_inference_sub_batched(&input_refs, |window| {
+            observed_window_sizes.push(window.len());
+            assert!(
+                window.len() <= EMBED_SUB_BATCH_SIZE,
+                "no window may exceed EMBED_SUB_BATCH_SIZE"
+            );
+            assert!(!window.is_empty(), "windows must never be empty");
+            Ok(window
+                .iter()
+                .map(|text| {
+                    let index: usize = text.parse().expect("stub input must be a usize");
+                    encode_index_embedding(index)
+                })
+                .collect())
+        })
+        .expect("sub-batched inference must succeed with a stub closure");
+
+        // Count.
+        assert_eq!(out.len(), 100, "100 inputs must yield 100 embeddings");
+
+        // Order / concat: out[i] must decode back to input i across windows.
+        for (index, embedding) in out.iter().enumerate() {
+            assert_eq!(
+                embedding.as_slice()[0] as usize,
+                index,
+                "embedding {index} must map back to input {index} (order preserved across windows)"
+            );
+        }
+
+        // Windowing: 100 / 48 → [48, 48, 4], proving non-multiple concatenation.
+        assert_eq!(observed_window_sizes, vec![48, 48, 4]);
+    }
+
+    /// Empty input must early-return `Ok(vec![])` and never invoke the closure.
+    #[test]
+    fn sub_batched_returns_empty_without_invoking_closure() {
+        let mut invoked = false;
+        let out = CandleEmbedder::run_inference_sub_batched(&[], |_window| {
+            invoked = true;
+            Ok(vec![])
+        })
+        .expect("empty input must succeed");
+
+        assert!(out.is_empty(), "empty input must yield no embeddings");
+        assert!(!invoked, "the closure must not run on empty input");
+    }
+
+    /// A window error must propagate (no silent drop / partial concat).
+    #[test]
+    fn sub_batched_propagates_window_error() {
+        let inputs: Vec<String> = (0..50).map(|index| index.to_string()).collect();
+        let input_refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+
+        let mut window_count = 0;
+        let result = CandleEmbedder::run_inference_sub_batched(&input_refs, |_window| {
+            window_count += 1;
+            // Fail on the SECOND window (the 49..50 tail), after the first
+            // succeeds, to prove the error short-circuits the concat.
+            if window_count == 2 {
+                Err(EmbedderError::InferenceFailed("boom".to_string()))
+            } else {
+                Ok(vec![encode_index_embedding(0); EMBED_SUB_BATCH_SIZE])
+            }
+        });
+
+        assert!(
+            matches!(result, Err(EmbedderError::InferenceFailed(_))),
+            "a window error must propagate, not be swallowed"
+        );
     }
 
     #[test]

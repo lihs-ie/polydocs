@@ -541,8 +541,11 @@ async fn run_add(
         match use_case.execute(input, &*infra.preset_registry).await {
             Ok(output) => {
                 eprintln!(
-                    "indexed library '{}': {} chunks in {}ms",
-                    output.library_identifier, output.indexed_doc_count, output.elapsed_ms
+                    "indexed library '{}': {} chunks in {}ms ({} files skipped)",
+                    output.library_identifier,
+                    output.indexed_doc_count,
+                    output.elapsed_ms,
+                    output.skipped_file_count
                 );
                 0
             }
@@ -599,8 +602,11 @@ async fn run_add(
         {
             Ok(output) => {
                 eprintln!(
-                    "indexed library '{}': {} chunks in {}ms",
-                    output.library_identifier, output.indexed_doc_count, output.elapsed_ms
+                    "indexed library '{}': {} chunks in {}ms ({} files skipped)",
+                    output.library_identifier,
+                    output.indexed_doc_count,
+                    output.elapsed_ms,
+                    output.skipped_file_count
                 );
                 0
             }
@@ -1126,12 +1132,13 @@ async fn execute_sync_once(
     let output = use_case.execute(input).await?;
     for result in &output.synced_libraries {
         eprintln!(
-            "synced '{}': {} changed files, +{} -{}  chunks, {}ms",
+            "synced '{}': {} changed files, +{} -{}  chunks, {}ms ({} files skipped)",
             result.library,
             result.changed_file_count,
             result.added_chunk_count,
             result.removed_chunk_count,
             result.elapsed_ms,
+            result.skipped_file_count,
         );
     }
     Ok(())

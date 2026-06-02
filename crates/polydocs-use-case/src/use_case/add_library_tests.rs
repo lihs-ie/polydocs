@@ -434,6 +434,10 @@ mod tests {
         let output = result.unwrap();
         assert_eq!(output.library_identifier, "nextjs");
         assert_eq!(output.indexed_doc_count, 0);
+        assert_eq!(
+            output.skipped_file_count, 0,
+            "an empty docs dir skips no files"
+        );
     }
 
     #[tokio::test]

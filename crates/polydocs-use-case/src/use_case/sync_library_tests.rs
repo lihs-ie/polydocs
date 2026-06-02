@@ -145,6 +145,10 @@ mod tests {
         assert_eq!(sync_result.added_chunk_count, 0);
         assert_eq!(sync_result.removed_chunk_count, 0);
         assert_eq!(sync_result.new_sha, sha);
+        assert_eq!(
+            sync_result.skipped_file_count, 0,
+            "a no-op sync skips no files"
+        );
     }
 
     #[tokio::test]

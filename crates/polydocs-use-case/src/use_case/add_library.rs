@@ -5,11 +5,18 @@ use std::time::Instant;
 use polydocs_domain::{
     BaseUrl, Chunk, Chunker, ChunkingService, Cloner, DocStore, DocsPath, Document,
     DocumentIdentifier, Embedder, Library, LibraryIdentifier, LibraryName, ParsedDocument,
-    ParserError, ParserRegistry, Preset, PresetRegistry, UnitOfWork, UnitOfWorkRepositories, Url,
+    ParserRegistry, Preset, PresetRegistry, UnitOfWork, UnitOfWorkRepositories, Url,
 };
 
 use crate::dto::{AddLibraryInput, AddLibraryOutput};
 use crate::error::AddLibraryUseCaseError;
+
+/// Maximum size of a single source file that will be read and indexed.
+///
+/// Files larger than this are skipped-and-warned (not aborted): a runaway
+/// generated artifact must not OOM the indexer or poison the FTS5/embedding
+/// index. ~5 MiB comfortably covers real prose docs while excluding dumps.
+const MAX_INDEXABLE_FILE_BYTES: u64 = 5 * 1024 * 1024;
 
 /// DD-102: Preset-driven library indexing use case (UC-002).
 ///
@@ -142,7 +149,7 @@ where
 
         // Stage 2 & 3: Parse + Chunk
         let docs_dir = dest.join(docs_path.as_str());
-        let parsed_files =
+        let (parsed_files, skipped_file_count) =
             collect_and_parse_files(&docs_dir, &extensions, self.parser_registry.as_ref()).await?;
 
         let chunks_per_file: Vec<(DocsPath, Vec<Chunk>)> = parsed_files
@@ -227,6 +234,7 @@ where
         Ok(AddLibraryOutput {
             library_identifier: library_identifier_string,
             indexed_doc_count,
+            skipped_file_count,
             elapsed_ms,
         })
     }
@@ -395,7 +403,7 @@ where
 
         // Stage 2 & 3: Parse + Chunk
         let docs_dir = dest.join(docs_path.as_str());
-        let parsed_files =
+        let (parsed_files, skipped_file_count) =
             collect_and_parse_files(&docs_dir, &extensions, self.parser_registry.as_ref()).await?;
 
         let chunks_per_file: Vec<(DocsPath, Vec<Chunk>)> = parsed_files
@@ -480,6 +488,7 @@ where
         Ok(AddLibraryOutput {
             library_identifier: library_identifier_string,
             indexed_doc_count,
+            skipped_file_count,
             elapsed_ms,
         })
     }
@@ -546,13 +555,21 @@ fn derive_identifier_from_url(url: &str) -> Result<LibraryIdentifier, AddLibrary
 }
 
 /// Walks `docs_dir`, filters by `extensions`, and parses each file using the
-/// registry. Returns `(DocsPath, ParsedDocument)` pairs.
+/// registry. Returns the `(DocsPath, ParsedDocument)` pairs together with the
+/// number of files skipped.
+///
+/// Soft-degrade contract (indexing-pipeline-7): one bad file must never abort
+/// the whole library. A file is skipped-and-warned (and counted) when it has an
+/// invalid path, exceeds [`MAX_INDEXABLE_FILE_BYTES`], is unreadable, is not
+/// valid UTF-8 / is binary, or its parser rejects it. This mirrors the
+/// chunk-level skip pattern already used by the caller.
 async fn collect_and_parse_files(
     docs_dir: &std::path::Path,
     extensions: &[String],
     parser_registry: &dyn ParserRegistry,
-) -> Result<Vec<(DocsPath, ParsedDocument)>, AddLibraryUseCaseError> {
+) -> Result<(Vec<(DocsPath, ParsedDocument)>, u64), AddLibraryUseCaseError> {
     let mut results = Vec::new();
+    let mut skipped: u64 = 0;
 
     let entries = collect_files_recursive(docs_dir, extensions);
 
@@ -572,26 +589,75 @@ async fn collect_and_parse_files(
             .to_string_lossy()
             .to_string();
 
-        let docs_path =
-            DocsPath::new(&relative_path).map_err(|error| AddLibraryUseCaseError::Validation {
-                reason: format!("invalid path '{relative_path}': {error}"),
-            })?;
-
-        let content = std::fs::read_to_string(&entry_path).map_err(|error| {
-            AddLibraryUseCaseError::Validation {
-                reason: format!("cannot read file '{}': {error}", entry_path.display()),
+        let docs_path = match DocsPath::new(&relative_path) {
+            Ok(docs_path) => docs_path,
+            Err(error) => {
+                eprintln!("warn: skipping file with invalid path '{relative_path}': {error}");
+                skipped += 1;
+                continue;
             }
-        })?;
+        };
 
-        let parsed = parser
-            .parse(&content, &docs_path)
-            .await
-            .map_err(|error: ParserError| AddLibraryUseCaseError::Parse(error))?;
+        // Size guard BEFORE reading the file into memory.
+        if let Ok(metadata) = std::fs::metadata(&entry_path) {
+            if metadata.len() > MAX_INDEXABLE_FILE_BYTES {
+                eprintln!(
+                    "warn: skipping oversized file '{}': {} bytes > {} limit",
+                    entry_path.display(),
+                    metadata.len(),
+                    MAX_INDEXABLE_FILE_BYTES
+                );
+                skipped += 1;
+                continue;
+            }
+        }
+
+        let Ok(bytes) = std::fs::read(&entry_path) else {
+            eprintln!(
+                "warn: skipping unreadable or non-UTF8/binary file '{}'",
+                entry_path.display()
+            );
+            skipped += 1;
+            continue;
+        };
+
+        let Some(content) = decode_utf8_text(&bytes) else {
+            eprintln!(
+                "warn: skipping unreadable or non-UTF8/binary file '{}'",
+                entry_path.display()
+            );
+            skipped += 1;
+            continue;
+        };
+
+        let parsed = match parser.parse(&content, &docs_path).await {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                eprintln!(
+                    "warn: skipping file '{}': parse failed: {error}",
+                    docs_path.as_str()
+                );
+                skipped += 1;
+                continue;
+            }
+        };
 
         results.push((docs_path, parsed));
     }
 
-    Ok(results)
+    Ok((results, skipped))
+}
+
+/// Decodes raw file bytes as UTF-8 text, rejecting binary content.
+///
+/// Returns `None` when the bytes contain a NUL byte (the same cheap heuristic
+/// git uses to detect binary files) or are not valid UTF-8. A doc with a NUL
+/// byte is not real prose and would poison FTS5/embeddings anyway.
+fn decode_utf8_text(bytes: &[u8]) -> Option<String> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok().map(str::to_owned)
 }
 
 /// Recursively collects files under `root` whose extension matches any in `extensions`.
@@ -920,6 +986,142 @@ mod build_documents_with_embed_tests {
                 .iter()
                 .all(|document| document.embedding.is_none()),
             "every Document must have embedding=None when inference fails"
+        );
+    }
+}
+
+#[cfg(test)]
+mod collect_and_parse_files_tests {
+    use async_trait::async_trait;
+    use polydocs_domain::{DocsPath, ParsedDocument, Parser, ParserError, ParserRegistry};
+
+    use super::{collect_and_parse_files, decode_utf8_text};
+
+    /// Trivial `Parser` stub: returns an empty `ParsedDocument` on success, or a
+    /// `ParseFailed` error when the file path basename starts with `"bad"`.
+    struct StubParser {
+        extension: &'static str,
+    }
+
+    #[async_trait]
+    impl Parser for StubParser {
+        async fn parse(
+            &self,
+            _content: &str,
+            path: &DocsPath,
+        ) -> Result<ParsedDocument, ParserError> {
+            let basename = path.as_str().rsplit('/').next().unwrap_or(path.as_str());
+            if basename.starts_with("bad") {
+                return Err(ParserError::ParseFailed {
+                    reason: format!("stub rejects '{}'", path.as_str()),
+                });
+            }
+            Ok(ParsedDocument {
+                title: None,
+                headings: vec![],
+                plain_text: String::new(),
+                code_blocks: vec![],
+            })
+        }
+
+        fn supported_extension(&self) -> &str {
+            self.extension
+        }
+    }
+
+    /// Registry that returns the same `StubParser` for the `md` extension.
+    struct StubRegistry {
+        parser: StubParser,
+    }
+
+    impl StubRegistry {
+        fn new() -> Self {
+            Self {
+                parser: StubParser { extension: "md" },
+            }
+        }
+    }
+
+    impl ParserRegistry for StubRegistry {
+        fn get_parser<'a>(&'a self, extension: &str) -> Option<&'a dyn Parser> {
+            if extension == "md" {
+                Some(&self.parser)
+            } else {
+                None
+            }
+        }
+
+        fn supported_extensions(&self) -> Vec<&'static str> {
+            vec!["md"]
+        }
+    }
+
+    #[test]
+    fn decode_utf8_text_accepts_utf8_and_rejects_binary() {
+        assert!(decode_utf8_text(b"hello").is_some());
+        assert!(
+            decode_utf8_text(b"a\x00b").is_none(),
+            "NUL byte must be rejected as binary"
+        );
+        assert!(
+            decode_utf8_text(&[0xff, 0xfe]).is_none(),
+            "invalid UTF-8 must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_binary_and_non_utf8_files_are_skipped_not_aborted() {
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let docs_dir = temp_dir.path().join("docs");
+        std::fs::create_dir_all(&docs_dir).expect("create docs dir");
+
+        // (1) valid file
+        std::fs::write(docs_dir.join("index.md"), b"# Title\n\nValid prose.\n")
+            .expect("write index.md");
+        // (2) oversized file (> 5 MiB)
+        std::fs::write(docs_dir.join("huge.md"), vec![b'a'; 6 * 1024 * 1024])
+            .expect("write huge.md");
+        // (3) binary file with a NUL byte
+        std::fs::write(docs_dir.join("logo.md"), b"\x00\xff").expect("write logo.md");
+        // (4) non-UTF8 file
+        std::fs::write(docs_dir.join("bad-bytes.md"), [0xff, 0xfe, 0xfd]).expect("write bad-bytes");
+
+        let registry = StubRegistry::new();
+        let extensions = vec!["md".to_string()];
+
+        let (parsed, skipped) = collect_and_parse_files(&docs_dir, &extensions, &registry)
+            .await
+            .expect("collect must succeed despite bad files");
+
+        assert_eq!(parsed.len(), 1, "only the valid index.md must be parsed");
+        assert_eq!(skipped, 3, "oversized + binary + non-UTF8 = 3 skips");
+    }
+
+    #[tokio::test]
+    async fn parser_rejecting_file_is_skipped_not_aborted() {
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let docs_dir = temp_dir.path().join("docs");
+        std::fs::create_dir_all(&docs_dir).expect("create docs dir");
+
+        std::fs::write(docs_dir.join("good.md"), b"ok").expect("write good.md");
+        // The stub parser rejects any file whose basename starts with "bad".
+        std::fs::write(docs_dir.join("bad.md"), b"trigger parse error").expect("write bad.md");
+
+        let registry = StubRegistry::new();
+        let extensions = vec!["md".to_string()];
+
+        let result = collect_and_parse_files(&docs_dir, &extensions, &registry).await;
+
+        let (parsed, skipped) = result.expect("a parser error must not abort the collection");
+        assert_eq!(parsed.len(), 1, "only good.md survives");
+        assert_eq!(
+            skipped, 1,
+            "the parser-rejecting bad.md is counted as a skip"
+        );
+        assert_eq!(
+            parsed[0].0.as_str(),
+            "good.md",
+            "the surviving file must be good.md"
         );
     }
 }
