@@ -1,4 +1,7 @@
-use polydocs_infrastructure::dal::{connection::open_connection, migrations::V001_INIT};
+use polydocs_infrastructure::dal::{
+    connection::{install_sqlite_vec_auto_extension, open_connection},
+    migrations::V001_INIT,
+};
 use rusqlite::{Connection, params};
 
 struct TestDb {
@@ -138,6 +141,9 @@ fn v002_then_v003_upgrade_preserves_existing_metrics_rows() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("polydocs.db");
     {
+        // Raw connection bypasses open_connection; register vec0 ourselves so
+        // V001_INIT's documents_vec virtual table compiles under nextest isolation.
+        install_sqlite_vec_auto_extension();
         let conn = Connection::open(&db_path).expect("v001 connection");
         conn.execute_batch(V001_INIT).expect("v001 schema");
         conn.pragma_update(None, "user_version", 1)
@@ -209,6 +215,9 @@ fn v003_upgrade_backfills_library_display_name() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("polydocs.db");
     {
+        // Raw connection bypasses open_connection; register vec0 ourselves so
+        // V001_INIT's documents_vec virtual table compiles under nextest isolation.
+        install_sqlite_vec_auto_extension();
         let conn = Connection::open(&db_path).expect("v002 connection");
         conn.execute_batch(V001_INIT).expect("v001 schema");
         conn.execute_batch(

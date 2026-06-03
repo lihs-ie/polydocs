@@ -83,7 +83,17 @@ fn ensure_parent_dir(db_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn install_sqlite_vec_auto_extension() {
+/// Registers the bundled `sqlite-vec` (`vec0`) extension as a SQLite
+/// auto-extension for the whole process.
+///
+/// Idempotent (guarded by [`Once`]). `open_connection` calls this, so normal
+/// production code never needs to. It is `pub` so that tests which open a RAW
+/// [`Connection`] (bypassing `open_connection`) to exercise migration SQL in
+/// isolation can register `vec0` first — under `cargo nextest` each test runs
+/// in its own process, so a test cannot rely on another test having registered
+/// the extension. Without this, `V001_INIT` (which creates the `documents_vec`
+/// `vec0` virtual table) fails with `no such module: vec0`.
+pub fn install_sqlite_vec_auto_extension() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| unsafe {
         type SqliteAutoExtension = unsafe extern "C" fn(
