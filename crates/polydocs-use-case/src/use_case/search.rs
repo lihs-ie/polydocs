@@ -10,10 +10,6 @@ use polydocs_domain::{
 use crate::dto::{SearchInput, SearchModeDto, SearchOutput, SearchResultItem};
 use crate::error::SearchUseCaseError;
 
-// StalenessCalculator is a zero-sized stateless helper; it is accessed via its
-// associated functions, so the field exists only to satisfy Clippy's "field not
-// used" lint through the `#[allow]` below while still documenting intent.
-
 /// DD-101: SearchUseCase (UC-001).
 ///
 /// Combines FTS5 keyword search and vector (semantic) search via
@@ -33,8 +29,6 @@ where
 {
     hybrid_search: HybridSearchService<Arc<DocStorePort>, Arc<VectorStorePort>, Arc<EmbedPort>>,
     doc_store: Arc<DocStorePort>,
-    #[allow(dead_code)]
-    staleness_calculator: StalenessCalculator,
     default_thresholds: StalenessThresholds,
 }
 
@@ -59,7 +53,6 @@ where
         Self {
             hybrid_search,
             doc_store,
-            staleness_calculator: StalenessCalculator,
             default_thresholds: StalenessThresholds::default(),
         }
     }
@@ -77,7 +70,6 @@ where
         Self {
             hybrid_search,
             doc_store,
-            staleness_calculator: StalenessCalculator,
             default_thresholds: thresholds,
         }
     }
@@ -426,8 +418,9 @@ mod integration_tests {
 
     #[tokio::test]
     async fn limit_is_capped_at_20() {
-        // We verify that requesting limit=100 is silently capped: the mock
-        // returns 1 document and no panic occurs.
+        // Verify that requesting limit=100 is capped to 20 before the store is
+        // called. Hybrid mode doubles the per-store limit to 2*cap=40 so that RRF
+        // has enough candidates; we assert fts5_search receives exactly 40.
         let doc_id = DocumentIdentifier::from(2);
         let doc = make_document(doc_id, "serde");
         let embedding = Embedding::new(vec![0.0; 384]).unwrap();
@@ -435,6 +428,7 @@ mod integration_tests {
         let mut doc_store = MockDocStore::new();
         doc_store
             .expect_fts5_search()
+            .withf(|_, _, limit| *limit == 40)
             .returning(move |_, _, _| Ok(vec![(doc_id, 1.0)]));
         doc_store
             .expect_fetch_documents()
@@ -443,6 +437,7 @@ mod integration_tests {
         let mut vector_store = MockVectorStore::new();
         vector_store
             .expect_search()
+            .withf(|_, _, limit| *limit == 40)
             .returning(move |_, _, _| Ok(vec![]));
 
         let mut embedder = MockEmbedder::new();

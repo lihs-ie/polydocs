@@ -28,11 +28,14 @@ impl Parser for LhsParser {
 fn parse_lhs(content: &str) -> Result<ParsedDocument, ParserError> {
     let mut state = ParseState::new(content);
     state.run();
+    let code_blocks = state.code_blocks;
+    let function_signatures = super::citation_extractor::extract_function_signatures(&code_blocks);
     Ok(ParsedDocument {
         title: state.title,
         headings: state.headings,
         plain_text: normalize_plain_text(&state.plain_text),
-        code_blocks: state.code_blocks,
+        code_blocks,
+        function_signatures,
     })
 }
 

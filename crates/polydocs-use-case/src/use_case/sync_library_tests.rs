@@ -145,7 +145,7 @@ mod tests {
         let sync_result = &output.synced_libraries[0];
         assert_eq!(sync_result.changed_file_count, 0);
         assert_eq!(sync_result.added_chunk_count, 0);
-        assert_eq!(sync_result.removed_chunk_count, 0);
+        assert_eq!(sync_result.removed_file_count, 0);
         assert_eq!(sync_result.new_sha, sha);
         assert_eq!(
             sync_result.skipped_file_count, 0,
@@ -164,6 +164,11 @@ mod tests {
         doc_store
             .expect_get_library()
             .returning(move |_| Ok(Some(library_clone.clone())));
+        // force=true full-rebuild path lists tracked DB paths to compute the
+        // deleted-file set; none are tracked in this unit scenario.
+        doc_store
+            .expect_list_document_paths_by_library()
+            .returning(|_| Ok(vec![]));
 
         let mut cloner = MockCloner::new();
         let new_sha_str = new_sha.to_string();
@@ -171,8 +176,12 @@ mod tests {
         cloner
             .expect_fetch_head_sha()
             .returning(move |_, _| Ok(CommitSha::new(&new_sha_str).unwrap()));
-        // With force=true the impl uses collect_docs_paths (no diff_paths call).
-        // diff_paths should NOT be called.
+        // fetch_and_checkout updates the local clone to the new sha.
+        cloner
+            .expect_fetch_and_checkout()
+            .returning(|_, _, _, _| Ok(()));
+        // With force=true the impl rebuilds from the working tree (no diff_paths
+        // call). diff_paths should NOT be called.
 
         // The docs_dir doesn't exist (temp_dir/mylib/docs), so collect returns empty.
         // UoW operations: write_documents (0 docs), upsert_library, gc_blame_cache (0 paths).
@@ -275,6 +284,9 @@ mod tests {
         cloner
             .expect_fetch_head_sha()
             .returning(move |_, _| Ok(CommitSha::new(&new_sha_str).unwrap()));
+        cloner
+            .expect_fetch_and_checkout()
+            .returning(|_, _, _, _| Ok(()));
         cloner
             .expect_diff_paths()
             .returning(|_, _, _, _| Err(ClonerError::Git("diff failed".to_string())));

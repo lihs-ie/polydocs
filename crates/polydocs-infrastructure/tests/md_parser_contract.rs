@@ -170,6 +170,65 @@ async fn md_parser_handles_ten_markdown_samples() {
     }
 }
 
+#[tokio::test]
+async fn md_parser_empty_input_produces_empty_document() {
+    let parser = MdParser;
+    let path = DocsPath::new("docs/empty.md").unwrap();
+
+    let parsed = parser.parse("", &path).await.expect("empty markdown");
+
+    assert!(parsed.title.is_none());
+    assert!(parsed.headings.is_empty());
+    assert!(parsed.plain_text.is_empty());
+    assert!(parsed.code_blocks.is_empty());
+}
+
+#[tokio::test]
+async fn md_parser_whitespace_only_produces_empty_document() {
+    let parser = MdParser;
+    let path = DocsPath::new("docs/whitespace.md").unwrap();
+
+    let parsed = parser
+        .parse("   \n  \n", &path)
+        .await
+        .expect("whitespace markdown");
+
+    assert!(parsed.title.is_none());
+    assert!(parsed.headings.is_empty());
+    assert!(parsed.plain_text.is_empty());
+    assert!(parsed.code_blocks.is_empty());
+}
+
+#[tokio::test]
+async fn md_parser_yaml_frontmatter_does_not_appear_in_plain_text() {
+    let parser = MdParser;
+    let path = DocsPath::new("docs/12_frontmatter.md").unwrap();
+    let content = include_str!("fixtures/md/12_frontmatter.md");
+
+    let parsed = parser
+        .parse(content, &path)
+        .await
+        .expect("frontmatter markdown");
+
+    assert!(
+        !parsed.plain_text.contains("title: My Page"),
+        "YAML frontmatter key should not appear in plain_text"
+    );
+    assert!(
+        !parsed.plain_text.contains("description: A test page"),
+        "YAML frontmatter value should not appear in plain_text"
+    );
+    assert!(
+        parsed.plain_text.contains("Body text here."),
+        "body text should appear in plain_text"
+    );
+    assert_eq!(
+        parsed.title.as_deref(),
+        Some("Actual Heading"),
+        "title should come from H1 heading, not frontmatter"
+    );
+}
+
 #[test]
 fn md_parser_reports_supported_extension() {
     assert_eq!(MdParser.supported_extension(), "md");

@@ -107,7 +107,10 @@ pub struct LibrarySyncResult {
     pub library: String,
     pub changed_file_count: u64,
     pub added_chunk_count: i64,
-    pub removed_chunk_count: i64,
+    /// Number of file paths removed in this sync (files deleted from the
+    /// repository at the new SHA). One file may have had multiple chunks; this
+    /// field counts files, not chunks.
+    pub removed_file_count: u64,
     pub new_sha: String,
     /// Number of source files skipped during this sync (oversized / non-UTF8 /
     /// binary / invalid-path / parser-rejecting). A skipped file that was part
@@ -150,6 +153,9 @@ pub struct LibrarySummaryItem {
     pub commits_behind: u64,
     /// Age in days of the oldest document in this library, or `None` if unknown.
     pub oldest_age_days: Option<u64>,
+    /// "fresh" | "recent" | "stale" | "outdated" derived from `oldest_age_days`.
+    /// Defaults to "fresh" when `oldest_age_days` is unknown.
+    pub staleness_band: String,
 }
 
 // ─────────────────────────────────────────────
@@ -345,4 +351,6 @@ pub struct ReadDocumentOutput {
     pub is_latest: bool,
     pub commits_behind: u64,
     pub function_signatures: Vec<String>,
+    /// Total number of chunks for this document's file path in this library.
+    pub chunk_count: u64,
 }

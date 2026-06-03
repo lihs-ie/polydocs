@@ -119,9 +119,16 @@ where
         let (fts_results, vector_results) = tokio::join!(keyword, semantic);
 
         let fts_results = fts_results.map_err(HybridSearchError::from)?;
-        Ok(self
-            .rrf
-            .fuse(fts_results, vector_results.unwrap_or_default(), limit))
+        let resolved_vector_results = match vector_results {
+            Ok(results) => results,
+            Err(ref error) => {
+                eprintln!(
+                    "warn: vector store error in hybrid search; degrading to FTS5-only: {error}"
+                );
+                vec![]
+            }
+        };
+        Ok(self.rrf.fuse(fts_results, resolved_vector_results, limit))
     }
 
     async fn keyword(

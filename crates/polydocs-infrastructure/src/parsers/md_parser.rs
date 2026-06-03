@@ -26,11 +26,14 @@ fn parse_markdown(content: &str) -> Result<ParsedDocument, ParserError> {
     for (event, range) in parser {
         state.handle_event(content, event, range)?;
     }
+    let code_blocks = state.code_blocks;
+    let function_signatures = super::citation_extractor::extract_function_signatures(&code_blocks);
     Ok(ParsedDocument {
         title: state.title,
         headings: state.headings,
         plain_text: normalize_plain_text(&state.plain_text),
-        code_blocks: state.code_blocks,
+        code_blocks,
+        function_signatures,
     })
 }
 
@@ -42,6 +45,7 @@ struct ParseState {
     code_blocks: Vec<CodeBlock>,
     heading: Option<HeadingState>,
     code_block: Option<CodeBlockState>,
+    in_metadata_block: bool,
 }
 
 impl ParseState {
@@ -52,6 +56,12 @@ impl ParseState {
         range: Range<usize>,
     ) -> Result<(), ParserError> {
         match event {
+            Event::Start(Tag::MetadataBlock(_)) => {
+                self.in_metadata_block = true;
+            }
+            Event::End(TagEnd::MetadataBlock(_)) => {
+                self.in_metadata_block = false;
+            }
             Event::Start(Tag::Heading { level, .. }) => {
                 self.heading = Some(HeadingState {
                     level,
@@ -129,6 +139,9 @@ impl ParseState {
     }
 
     fn push_text(&mut self, text: &str, range: Option<Range<usize>>) {
+        if self.in_metadata_block {
+            return;
+        }
         if let Some(code_block) = &mut self.code_block {
             code_block.text.push_str(text);
             if let Some(range) = range {

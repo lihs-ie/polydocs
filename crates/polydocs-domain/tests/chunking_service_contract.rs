@@ -146,6 +146,7 @@ fn chunking_service_implements_chunker_trait_for_parsed_documents() {
         headings: vec![],
         plain_text: "alpha beta".to_string(),
         code_blocks: vec![],
+        function_signatures: vec![],
     };
     let path = polydocs_domain::DocsPath::new("guide.md").unwrap();
 

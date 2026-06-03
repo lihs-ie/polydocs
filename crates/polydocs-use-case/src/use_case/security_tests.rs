@@ -58,8 +58,22 @@ mod tests {
             let Some(host) = parsed.host_str() else {
                 return false;
             };
-            let origin = format!("{}://{}", parsed.scheme(), host);
-            self.trusted_origins.contains(&origin)
+            let scheme_and_host = format!("{}://{}", parsed.scheme(), host);
+            self.trusted_origins.iter().any(|entry| {
+                if entry.contains('/') && entry.len() > scheme_and_host.len() {
+                    // Path-prefix entry (e.g. "https://github.com/lihs-ie/"): check
+                    // that the URL starts with the allowlist entry (after normalizing
+                    // trailing slashes on both sides).
+                    let normalized_entry = entry.trim_end_matches('/');
+                    let normalized_url = url.trim_end_matches('/');
+                    normalized_url == normalized_entry
+                        || normalized_url.starts_with(&format!("{normalized_entry}/"))
+                } else {
+                    // Host-level entry (e.g. "https://github.com"): match any repo
+                    // on that host.
+                    entry == &scheme_and_host
+                }
+            })
         }
     }
 

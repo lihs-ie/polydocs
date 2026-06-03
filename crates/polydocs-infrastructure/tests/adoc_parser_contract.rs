@@ -73,9 +73,9 @@ fn adoc_mapper_parses_docbook_source_block() {
         Some("rust"),
         "code block language should be rust"
     );
-    assert!(
-        doc.code_blocks[0].content.contains("fn main()"),
-        "code block content should contain fn main()"
+    assert_eq!(
+        doc.code_blocks[0].content, "fn main() {\n    println!(\"hi\");\n}\n",
+        "code block content should match exactly (trailing newline required)"
     );
     // line_start/line_end are 0-fixed in v1
     assert_eq!(doc.code_blocks[0].line_start, 0);

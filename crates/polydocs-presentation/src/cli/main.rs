@@ -4,7 +4,11 @@ use clap::{Parser, Subcommand};
 use polydocs_domain::DocStore as _;
 use polydocs_presentation::{composition::Infrastructure, logging};
 use polydocs_use_case::{
-    dto::{AddLibraryInput, ListLibrariesInput, SearchInput, SearchModeDto, SyncLibraryInput},
+    dto::{
+        AddLibraryInput, EditorDto, GetMetricsInput, ListLibrariesInput, ManageTrustInput,
+        MetricsFormatDto, SearchInput, SearchModeDto, SetupEditorInput, SyncLibraryInput,
+        TrustSubcommand, ValidatePresetsInput,
+    },
     error::SyncLibraryUseCaseError,
 };
 
@@ -171,13 +175,15 @@ enum Command {
     /// Sync indexed libraries against their remote repositories.
     ///
     /// Only re-indexes files that changed since the last sync (diff index).
-    /// When POLYDOCS_OFFLINE=1 the command exits with code 4.
+    ///
+    /// Offline mode: set POLYDOCS_OFFLINE=1 in the environment to skip
+    /// all network calls and exit with code 4 immediately.
     ///
     /// Exit codes:
     ///   0  success
     ///   1  library not found
     ///   2  Git fetch / auth error
-    ///   4  offline mode active
+    ///   4  offline mode active (POLYDOCS_OFFLINE=1)
     ///   5  DB / IO / transaction error
     Sync {
         /// Library to sync (omit to sync all indexed libraries).
@@ -376,9 +382,10 @@ async fn main() {
 
 async fn dispatch(cli: Cli) -> i32 {
     // Build the composition root once per invocation.  Commands that do not
-    // need a database connection (auth, serve, setup) build it lazily or skip
-    // it entirely.
+    // need a database connection (auth, serve, setup, trust) build it lazily or
+    // skip it entirely.
     let db_path = cli.db.as_deref();
+    let global_json = cli.json;
 
     match cli.command {
         Command::Add {
@@ -423,6 +430,11 @@ async fn dispatch(cli: Cli) -> i32 {
                     return 5;
                 }
             };
+            let format = if global_json {
+                "json".to_string()
+            } else {
+                format
+            };
             run_list(&infra, format).await
         }
 
@@ -439,6 +451,11 @@ async fn dispatch(cli: Cli) -> i32 {
                     eprintln!("error: failed to initialize database: {error}");
                     return 5;
                 }
+            };
+            let format = if global_json {
+                "json".to_string()
+            } else {
+                format
             };
             run_search(&infra, query, library, limit, mode, format).await
         }
@@ -461,16 +478,46 @@ async fn dispatch(cli: Cli) -> i32 {
 
         Command::Setup { editor, dry_run } => run_setup(editor, dry_run).await,
 
-        Command::Metrics { format } => run_metrics(format).await,
+        Command::Metrics { format } => {
+            let infra = match Infrastructure::build(db_path) {
+                Ok(infra) => infra,
+                Err(error) => {
+                    eprintln!("error: failed to initialize database: {error}");
+                    return 5;
+                }
+            };
+            let format = if global_json {
+                "json".to_string()
+            } else {
+                format
+            };
+            run_metrics(&infra, format).await
+        }
 
-        Command::PresetValidate { preset, all } => run_preset_validate(preset, all).await,
+        Command::PresetValidate { preset, all } => {
+            let infra = match Infrastructure::build(db_path) {
+                Ok(infra) => infra,
+                Err(error) => {
+                    eprintln!("error: failed to initialize database: {error}");
+                    return 5;
+                }
+            };
+            run_preset_validate(&infra, preset, all).await
+        }
 
         Command::Eval {
             library,
             questions,
             grid_search,
             format,
-        } => run_eval(library, questions, grid_search, format).await,
+        } => {
+            let format = if global_json {
+                "json".to_string()
+            } else {
+                format
+            };
+            run_eval(library, questions, grid_search, format).await
+        }
 
         Command::Trust { action } => run_trust(action).await,
 
@@ -552,6 +599,10 @@ async fn run_add(
             Err(error) => {
                 use polydocs_use_case::error::AddLibraryUseCaseError;
                 match &error {
+                    AddLibraryUseCaseError::PresetNotFound { .. } => {
+                        eprintln!("error: {error}");
+                        1
+                    }
                     AddLibraryUseCaseError::AlreadyExists { .. } => {
                         eprintln!("error: {error}");
                         1
@@ -577,7 +628,10 @@ async fn run_add(
         }
     } else {
         // URL-driven (manual) mode.
-        let repo_url = repo.unwrap();
+        let Some(repo_url) = repo else {
+            eprintln!("error: --repo is required when --preset is not specified");
+            return 64;
+        };
         let use_case = infra.build_add_library_manual_use_case().await;
         let input = AddLibraryInput {
             library_identifier: Some(library.clone()),
@@ -613,6 +667,10 @@ async fn run_add(
             Err(error) => {
                 use polydocs_use_case::error::AddLibraryUseCaseError;
                 match &error {
+                    AddLibraryUseCaseError::PresetNotFound { .. } => {
+                        eprintln!("error: {error}");
+                        1
+                    }
                     AddLibraryUseCaseError::AlreadyExists { .. } => {
                         eprintln!("error: {error}");
                         1
@@ -712,8 +770,8 @@ async fn run_list(infra: &Infrastructure, format: String) -> i32 {
         _ => {
             // table (default)
             println!(
-                "{:<20} {:<8} {:<8} {:<22} {:<16} Oldest Doc",
-                "Library", "Version", "Chunks", "Last Indexed", "Commits Behind"
+                "{:<20} {:<8} {:<8} {:<22} {:<16} {:<10}",
+                "NAME", "VERSION", "CHUNKS", "LAST_INDEXED", "COMMITS_BEHIND", "STALENESS"
             );
             println!("{}", "─".repeat(90));
             if output.libraries.is_empty() {
@@ -722,18 +780,18 @@ async fn run_list(infra: &Infrastructure, format: String) -> i32 {
             } else {
                 for library in &output.libraries {
                     let last_indexed = library.last_indexed.as_deref().unwrap_or("never");
-                    let oldest_doc = library
+                    let staleness = library
                         .oldest_age_days
-                        .map(|days| format!("{days} days"))
-                        .unwrap_or_else(|| "—".to_string());
+                        .map(staleness_band_from_age_days)
+                        .unwrap_or("—");
                     println!(
-                        "{:<20} {:<8} {:<8} {:<22} {:<16} {}",
+                        "{:<20} {:<8} {:<8} {:<22} {:<16} {:<10}",
                         library.name,
                         library.version.as_deref().unwrap_or("—"),
                         library.chunk_count,
                         last_indexed,
                         library.commits_behind,
-                        oldest_doc,
+                        staleness,
                     );
                 }
                 let stale_count = output
@@ -870,40 +928,127 @@ async fn run_sync(
 }
 
 async fn run_setup(editor: String, dry_run: bool) -> i32 {
-    // TODO: wire SetupEditorUseCase.
-    if dry_run {
-        eprintln!("polydocs setup [dry-run]: would configure {editor}");
-    } else {
-        eprintln!("polydocs setup: configuring {editor}");
-    }
-    0
-}
-
-async fn run_metrics(format: String) -> i32 {
-    // TODO: wire MetricsUseCase.
-    match format.as_str() {
-        "prometheus" => {
-            println!("# HELP polydocs_search_total Total search requests");
-            println!("# TYPE polydocs_search_total counter");
-            println!("polydocs_search_total 0");
-        }
+    let editor_dto = match editor.as_str() {
+        "claude-code" => EditorDto::ClaudeCode,
+        "cursor" => EditorDto::Cursor,
+        "cline" => EditorDto::Cline,
+        "codex" => EditorDto::Codex,
         _ => {
-            println!("{{\"search_total\":0,\"index_total\":0}}");
+            eprintln!("error: unsupported editor: {editor}");
+            return 64;
+        }
+    };
+
+    let use_case = polydocs_use_case::SetupEditorUseCase::new();
+    let input = SetupEditorInput {
+        editor: editor_dto,
+        dry_run,
+    };
+
+    match use_case.execute(input).await {
+        Ok(output) => {
+            eprintln!("{}", output.message);
+            0
+        }
+        Err(polydocs_use_case::error::SetupEditorUseCaseError::UnsupportedEditor { .. }) => {
+            eprintln!("error: unsupported editor: {editor}");
+            64
+        }
+        Err(error) => {
+            eprintln!("error: setup failed: {error}");
+            5
         }
     }
-    0
 }
 
-async fn run_preset_validate(preset: Option<String>, all: bool) -> i32 {
-    // TODO: wire ValidatePresetsUseCase.
-    if let Some(name) = preset {
-        eprintln!("polydocs preset-validate: preset={name}");
-    } else if all {
-        eprintln!("polydocs preset-validate: all");
-    } else {
-        eprintln!("polydocs preset-validate: all (default)");
+async fn run_metrics(infra: &Infrastructure, format: String) -> i32 {
+    use polydocs_use_case::error::GetMetricsUseCaseError;
+
+    let format_dto = match format.as_str() {
+        "prometheus" => Some(MetricsFormatDto::Prometheus),
+        _ => Some(MetricsFormatDto::Json),
+    };
+
+    let use_case = infra.build_get_metrics_use_case();
+    let input = GetMetricsInput { format: format_dto };
+
+    match use_case.execute(input).await {
+        Ok(output) => {
+            match format.as_str() {
+                "prometheus" => {
+                    println!("# HELP polydocs_search_total Total search requests (last 24h)");
+                    println!("# TYPE polydocs_search_total counter");
+                    println!("polydocs_search_total {}", output.search_count_24h);
+                    println!("# HELP polydocs_index_error_total Total index errors (last 24h)");
+                    println!("# TYPE polydocs_index_error_total counter");
+                    println!(
+                        "polydocs_index_error_total {}",
+                        output.index_error_count_24h
+                    );
+                }
+                _ => match serde_json::to_string(&output) {
+                    Ok(json) => println!("{json}"),
+                    Err(error) => {
+                        eprintln!("error: failed to serialize output: {error}");
+                        return 5;
+                    }
+                },
+            }
+            0
+        }
+        Err(GetMetricsUseCaseError::PrometheusNotImplemented) => {
+            eprintln!("error: prometheus format not yet implemented");
+            64
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            5
+        }
     }
-    0
+}
+
+async fn run_preset_validate(infra: &Infrastructure, preset: Option<String>, all: bool) -> i32 {
+    use polydocs_use_case::error::ValidatePresetsUseCaseError;
+
+    let use_case = polydocs_use_case::ValidatePresetsUseCase::new();
+    let input = ValidatePresetsInput {
+        library_name: preset,
+        all,
+    };
+
+    match use_case.execute(input, &*infra.preset_registry).await {
+        Ok(output) => {
+            if output.invalid == 0 {
+                eprintln!(
+                    "preset-validate: {}/{} presets valid",
+                    output.valid, output.total
+                );
+            } else {
+                for result in &output.results {
+                    if !result.valid {
+                        eprintln!(
+                            "invalid preset '{}': {}",
+                            result.preset_name,
+                            result.issues.join(", ")
+                        );
+                    }
+                }
+                eprintln!(
+                    "preset-validate: {}/{} presets invalid",
+                    output.invalid, output.total
+                );
+            }
+            if output.invalid > 0 { 64 } else { 0 }
+        }
+        Err(ValidatePresetsUseCaseError::Network(message)) => {
+            eprintln!("error: GitHub API validation failed: {message}");
+            2
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            5
+        }
+    }
 }
 
 async fn run_eval(
@@ -1073,19 +1218,50 @@ async fn run_eval(
 }
 
 async fn run_trust(action: TrustAction) -> i32 {
-    // TODO: wire TrustOriginUseCase.
-    match action {
-        TrustAction::Add { origin } => {
-            eprintln!("polydocs trust add: {origin}");
+    use polydocs_use_case::error::ManageTrustUseCaseError;
+
+    let use_case = match polydocs_use_case::ManageTrustUseCase::new() {
+        Ok(use_case) => use_case,
+        Err(error) => {
+            eprintln!("error: failed to initialize trust allowlist: {error}");
+            return 5;
         }
-        TrustAction::Remove { origin } => {
-            eprintln!("polydocs trust remove: {origin}");
+    };
+
+    let subcommand = match action {
+        TrustAction::Add { origin } => TrustSubcommand::Add { origin },
+        TrustAction::Remove { origin } => TrustSubcommand::Remove { origin },
+        TrustAction::List => TrustSubcommand::List,
+    };
+
+    match use_case.execute(ManageTrustInput { subcommand }).await {
+        Ok(output) => {
+            if output.action == "list" {
+                if output.origins.is_empty() {
+                    println!("(no trusted origins)");
+                } else {
+                    for origin in &output.origins {
+                        println!("{origin}");
+                    }
+                }
+            } else {
+                eprintln!("{}", output.message);
+            }
+            0
         }
-        TrustAction::List => {
-            eprintln!("polydocs trust list: (empty)");
+        Err(ManageTrustUseCaseError::NotInAllowlist { .. }) => {
+            eprintln!("error: origin not found in allowlist");
+            1
+        }
+        Err(ManageTrustUseCaseError::InvalidUrl { url }) => {
+            eprintln!("error: invalid origin URL: {url}");
+            64
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            5
         }
     }
-    0
 }
 
 async fn run_auth(action: AuthAction) -> i32 {
@@ -1133,11 +1309,11 @@ async fn execute_sync_once(
     let output = use_case.execute(input).await?;
     for result in &output.synced_libraries {
         eprintln!(
-            "synced '{}': {} changed files, +{} -{}  chunks, {}ms ({} files skipped)",
+            "synced '{}': {} changed files, +{} chunks, -{} files, {}ms ({} files skipped)",
             result.library,
             result.changed_file_count,
             result.added_chunk_count,
-            result.removed_chunk_count,
+            result.removed_file_count,
             result.elapsed_ms,
             result.skipped_file_count,
         );
@@ -1204,6 +1380,21 @@ fn parse_cron_to_interval_secs(expr: &str) -> Result<u64, String> {
 
     eprintln!("[EXPERIMENTAL] cron '{expr}': unsupported pattern, defaulting to hourly (3600s)");
     Ok(3600)
+}
+
+/// Maps an age in days to a staleness band string for the list table output.
+///
+/// Thresholds match the default StalenessThresholds (fresh ≤ 30d, recent ≤ 90d, stale ≤ 180d).
+fn staleness_band_from_age_days(age_days: u64) -> &'static str {
+    if age_days <= 30 {
+        "fresh"
+    } else if age_days <= 90 {
+        "recent"
+    } else if age_days <= 180 {
+        "stale"
+    } else {
+        "outdated"
+    }
 }
 
 // ---------------------------------------------------------------------------

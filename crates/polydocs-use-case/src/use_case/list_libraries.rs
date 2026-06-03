@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use polydocs_domain::{DocStore, StalenessThresholds};
+use polydocs_domain::{DocStore, StalenessBand, StalenessThresholds};
 
 use crate::dto::{LibrarySummaryItem, ListLibrariesInput, ListLibrariesOutput};
 use crate::error::ListLibrariesUseCaseError;
@@ -73,6 +73,12 @@ where
                 .last_synced_at
                 .map(|dt| (now - dt).num_days().max(0) as u64);
 
+            let staleness_band = staleness_band_label(
+                oldest_age_days
+                    .map(|age| staleness_band_from_age(age, &self.staleness_thresholds))
+                    .unwrap_or(StalenessBand::Fresh),
+            );
+
             // `commits_behind` defaults to 0 in v1; updated by `SyncLibraryUseCase`.
             let commits_behind: u64 = 0;
 
@@ -83,10 +89,32 @@ where
                 last_indexed,
                 commits_behind,
                 oldest_age_days,
+                staleness_band,
             });
         }
 
         Ok(ListLibrariesOutput { libraries: items })
+    }
+}
+
+fn staleness_band_from_age(age_days: u64, thresholds: &StalenessThresholds) -> StalenessBand {
+    if age_days < thresholds.fresh_days as u64 {
+        StalenessBand::Fresh
+    } else if age_days < thresholds.recent_days as u64 {
+        StalenessBand::Recent
+    } else if age_days <= thresholds.stale_days as u64 {
+        StalenessBand::Stale
+    } else {
+        StalenessBand::Outdated
+    }
+}
+
+fn staleness_band_label(band: StalenessBand) -> String {
+    match band {
+        StalenessBand::Fresh => "fresh".to_string(),
+        StalenessBand::Recent => "recent".to_string(),
+        StalenessBand::Stale => "stale".to_string(),
+        StalenessBand::Outdated => "outdated".to_string(),
     }
 }
 

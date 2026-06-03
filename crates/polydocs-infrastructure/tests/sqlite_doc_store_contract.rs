@@ -138,10 +138,9 @@ async fn document_error_paths_and_vector_cleanup_are_classified() {
         .expect("vec count");
     assert_eq!(vec_count, 0);
 
-    assert!(matches!(
-        store.fts5_search(":>", None, 10).await.unwrap_err(),
-        DocStoreError::Fts5SyntaxError { .. }
-    ));
+    // A symbol-only query (":>") has no searchable tokens after sanitization,
+    // so it degrades to an empty result set rather than an FTS5 parse error.
+    assert!(store.fts5_search(":>", None, 10).await.unwrap().is_empty());
     assert!(
         store
             .fts5_search("runtime", None, 0)
@@ -149,13 +148,11 @@ async fn document_error_paths_and_vector_cleanup_are_classified() {
             .unwrap()
             .is_empty()
     );
-    assert!(matches!(
-        store
-            .fetch_documents(&[identifier, DocumentIdentifier::from(999)])
-            .await
-            .unwrap_err(),
-        DocStoreError::Corruption { .. }
-    ));
+    let partial = store
+        .fetch_documents(&[identifier, DocumentIdentifier::from(999)])
+        .await
+        .unwrap();
+    assert_eq!(partial.len(), 1);
 }
 
 #[tokio::test]
@@ -242,7 +239,7 @@ async fn document_methods_upsert_fetch_search_and_delete_by_path() {
 }
 
 #[tokio::test]
-async fn fts5_search_returns_syntax_error_for_symbol_query() {
+async fn fts5_search_treats_symbol_query_as_phrase_without_error() {
     let (_dir, store) = store();
     store.upsert_library(&library("nextjs")).await.unwrap();
     store
@@ -255,8 +252,11 @@ async fn fts5_search_returns_syntax_error_for_symbol_query() {
         .await
         .unwrap();
 
-    let error = store.fts5_search("Bun.serve", None, 10).await.unwrap_err();
-    assert!(matches!(error, DocStoreError::Fts5SyntaxError { .. }));
+    // "Bun.serve" must not raise an FTS5 syntax error: the `.` is sanitized away
+    // and the query is matched as the phrase "Bun serve", which the indexed
+    // content contains.
+    let results = store.fts5_search("Bun.serve", None, 10).await.unwrap();
+    assert_eq!(results.len(), 1);
 }
 
 #[tokio::test]

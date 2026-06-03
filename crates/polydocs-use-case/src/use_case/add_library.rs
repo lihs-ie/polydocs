@@ -1498,6 +1498,7 @@ mod collect_and_parse_files_tests {
                 headings: vec![],
                 plain_text: String::new(),
                 code_blocks: vec![],
+                function_signatures: vec![],
             })
         }
 

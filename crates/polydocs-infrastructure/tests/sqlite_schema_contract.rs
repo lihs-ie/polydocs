@@ -64,7 +64,7 @@ fn migrations_create_current_schema_objects() {
         .conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 3);
+    assert_eq!(version, 5);
 
     for table in [
         "libraries",
@@ -94,6 +94,7 @@ fn migrations_create_current_schema_objects() {
 
     for index in [
         "idx_documents_library",
+        "idx_documents_library_path",
         "idx_documents_library_staleness",
         "idx_libraries_last_synced_sha",
         "idx_metrics_events_timestamp",
@@ -106,6 +107,10 @@ fn migrations_create_current_schema_objects() {
         ["library"]
     );
     assert_eq!(
+        indexed_columns(&db.conn, "idx_documents_library_path"),
+        ["library", "path"]
+    );
+    assert_eq!(
         indexed_columns(&db.conn, "idx_metrics_events_timestamp"),
         ["timestamp"]
     );
@@ -114,7 +119,12 @@ fn migrations_create_current_schema_objects() {
         ["event_type", "timestamp"]
     );
 
-    for trigger in ["documents_ai", "documents_au", "documents_ad"] {
+    for trigger in [
+        "documents_ai",
+        "documents_au",
+        "documents_ad",
+        "documents_vec_ad",
+    ] {
         assert!(object_exists(&db.conn, "trigger", trigger), "{trigger}");
     }
 }
@@ -207,7 +217,7 @@ fn v002_then_v003_upgrade_preserves_existing_metrics_rows() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 3);
+    assert_eq!(version, 5);
 }
 
 #[test]
@@ -249,7 +259,7 @@ fn v003_upgrade_backfills_library_display_name() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 3);
+    assert_eq!(version, 5);
 }
 
 #[test]

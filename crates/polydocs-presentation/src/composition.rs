@@ -21,8 +21,9 @@ use polydocs_infrastructure::{
     parsers::DefaultParserRegistry,
 };
 use polydocs_use_case::{
-    AddLibraryManualUseCase, AddLibraryUseCase, EvalRetrievalUseCase, ListLibrariesUseCase,
-    ReadDocumentUseCase, SearchUseCase, SyncLibraryUseCase, YamlPresetRegistry,
+    AddLibraryManualUseCase, AddLibraryUseCase, EvalRetrievalUseCase, GetMetricsUseCase,
+    ListLibrariesUseCase, ReadDocumentUseCase, SearchUseCase, SyncLibraryUseCase,
+    YamlPresetRegistry,
     dto::{ListLibrariesInput, ReadDocumentInput, SearchInput, SearchModeDto},
     error::{ListLibrariesUseCaseError, ReadDocumentUseCaseError, SearchUseCaseError},
 };
@@ -231,6 +232,11 @@ impl Infrastructure {
     /// Construct `ListLibrariesUseCase`.
     pub fn build_list_libraries_use_case(&self) -> ListLibrariesUseCase<SqliteDocStore> {
         ListLibrariesUseCase::new(Arc::clone(&self.doc_store))
+    }
+
+    /// Construct `GetMetricsUseCase`.
+    pub fn build_get_metrics_use_case(&self) -> GetMetricsUseCase<SqliteDocStore> {
+        GetMetricsUseCase::new(Arc::clone(&self.doc_store))
     }
 
     /// Construct `ReadDocumentUseCase`.
@@ -457,7 +463,7 @@ impl McpBackend for RealMcpBackend {
             "staleness_band": output.staleness_band,
             "is_latest": output.is_latest,
             "commits_behind": output.commits_behind,
-            "chunk_count": 1u32,
+            "chunk_count": output.chunk_count,
             "function_signatures": output.function_signatures,
         }))
     }
@@ -482,6 +488,7 @@ impl McpBackend for RealMcpBackend {
                     "total_chunks": library.chunk_count,
                     "oldest_age_days": library.oldest_age_days,
                     "commits_behind": library.commits_behind,
+                    "staleness_band": library.staleness_band,
                 })
             })
             .collect();
@@ -497,10 +504,6 @@ fn map_search_error(error: SearchUseCaseError) -> BackendFailure {
         SearchUseCaseError::LibraryNotFound { name } => BackendFailure {
             kind: McpErrorKind::LibraryNotFound,
             detail: format!("library not found: {name}"),
-        },
-        SearchUseCaseError::EmbeddingUnavailable => BackendFailure {
-            kind: McpErrorKind::EmbeddingUnavailable,
-            detail: "embedding unavailable; running in FTS5-only mode".to_string(),
         },
         other => BackendFailure {
             kind: McpErrorKind::StorageFailure,

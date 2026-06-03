@@ -27,8 +27,6 @@ where
     DocStorePort: DocStore,
 {
     doc_store: Arc<DocStorePort>,
-    #[allow(dead_code)]
-    staleness_calculator: StalenessCalculator,
     default_thresholds: StalenessThresholds,
 }
 
@@ -39,7 +37,6 @@ where
     pub fn new(doc_store: Arc<DocStorePort>) -> Self {
         Self {
             doc_store,
-            staleness_calculator: StalenessCalculator,
             default_thresholds: StalenessThresholds::default(),
         }
     }
@@ -47,7 +44,6 @@ where
     pub fn with_thresholds(doc_store: Arc<DocStorePort>, thresholds: StalenessThresholds) -> Self {
         Self {
             doc_store,
-            staleness_calculator: StalenessCalculator,
             default_thresholds: thresholds,
         }
     }
@@ -66,6 +62,13 @@ where
         let document = documents.pop().ok_or(ReadDocumentUseCaseError::NotFound {
             doc_id: input.doc_id,
         })?;
+
+        let chunk_count = self
+            .doc_store
+            .count_chunks_by_path(&document.library, &document.path)
+            .await
+            .unwrap_or(1)
+            .max(1);
 
         let now = Utc::now();
         let staleness_info =
@@ -90,6 +93,7 @@ where
                 .iter()
                 .map(|sig| sig.as_str().to_string())
                 .collect(),
+            chunk_count,
         })
     }
 
@@ -189,6 +193,9 @@ mod tests {
         doc_store
             .expect_fetch_documents()
             .returning(move |_| Ok(vec![doc.clone()]));
+        doc_store
+            .expect_count_chunks_by_path()
+            .returning(|_, _| Ok(3));
 
         let use_case = ReadDocumentUseCase::new(Arc::new(doc_store));
         let output = use_case
@@ -205,6 +212,7 @@ mod tests {
         assert_eq!(output.chunk_index, 0);
         assert_eq!(output.function_signatures, vec!["fn read()"]);
         assert_eq!(output.staleness_band, "fresh");
+        assert_eq!(output.chunk_count, 3);
     }
 
     #[tokio::test]
@@ -243,6 +251,9 @@ mod tests {
         doc_store
             .expect_fetch_documents()
             .returning(move |_| Ok(vec![doc.clone()]));
+        doc_store
+            .expect_count_chunks_by_path()
+            .returning(|_, _| Ok(1));
 
         let use_case = ReadDocumentUseCase::new(Arc::new(doc_store));
         let output = use_case
@@ -295,6 +306,9 @@ mod tests {
         doc_store
             .expect_fetch_documents()
             .returning(move |_| Ok(vec![doc.clone()]));
+        doc_store
+            .expect_count_chunks_by_path()
+            .returning(|_, _| Ok(1));
 
         let use_case = ReadDocumentUseCase::new(Arc::new(doc_store));
         let output = use_case

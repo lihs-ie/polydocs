@@ -24,11 +24,14 @@ fn parse_mdx(content: &str) -> Result<ParsedDocument, ParserError> {
     })?;
     let mut state = MdxState::default();
     state.walk_block(&tree);
+    let code_blocks = state.code_blocks;
+    let function_signatures = super::citation_extractor::extract_function_signatures(&code_blocks);
     Ok(ParsedDocument {
         title: state.title,
         headings: state.headings,
         plain_text: normalize_plain_text(&state.plain_text),
-        code_blocks: state.code_blocks,
+        code_blocks,
+        function_signatures,
     })
 }
 

@@ -124,7 +124,6 @@ fn error_mapping_follows_use_case_sot_for_mcp_codes() {
     assert_eq!(map_error(McpErrorKind::AuthenticationFailed).code, 1004);
     assert_eq!(map_error(McpErrorKind::OfflineModeActive).code, 1005);
     assert_eq!(map_error(McpErrorKind::AlreadyExists).code, 1006);
-    assert_eq!(map_error(McpErrorKind::EmbeddingUnavailable).code, 0);
     assert_eq!(map_error(McpErrorKind::InvalidParams).code, -32602);
     assert_eq!(map_error(McpErrorKind::StorageFailure).code, -32603);
     assert_eq!(

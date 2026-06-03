@@ -38,6 +38,16 @@ impl Cloner for FakeCloner {
     ) -> Result<Vec<DocsPath>, ClonerError> {
         Ok(Vec::new())
     }
+
+    async fn fetch_and_checkout(
+        &self,
+        _repo_path: &Path,
+        _branch: &str,
+        _docs_path: &DocsPath,
+        _target_sha: &CommitSha,
+    ) -> Result<(), ClonerError> {
+        Ok(())
+    }
 }
 
 struct FakeParser;
@@ -55,6 +65,7 @@ impl Parser for FakeParser {
                 line_start: 1,
                 line_end: 1,
             }],
+            function_signatures: vec![],
         })
     }
 

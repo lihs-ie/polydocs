@@ -168,20 +168,6 @@ fn delete_documents_by_path(
     library: &LibraryIdentifier,
     path: &DocsPath,
 ) -> Result<u64, WriterError> {
-    let mut statement = conn
-        .prepare("SELECT id FROM documents WHERE library = ?1 AND path = ?2")
-        .map_err(map_write_error)?;
-    let identifiers = statement
-        .query_map(params![library.as_str(), path.as_str()], |row| {
-            row.get::<_, i64>(0)
-        })
-        .map_err(map_write_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(map_write_error)?;
-    for identifier in &identifiers {
-        conn.execute("DELETE FROM documents_vec WHERE doc_id = ?1", [identifier])
-            .map_err(map_write_error)?;
-    }
     let deleted = conn
         .execute(
             "DELETE FROM documents WHERE library = ?1 AND path = ?2",

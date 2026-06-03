@@ -29,11 +29,21 @@ pub struct DocsPath(String);
 
 impl DocsPath {
     pub fn new(value: impl Into<String>) -> Result<Self, ValidationError> {
+        use std::path::Component;
         let value = value.into();
         if value.is_empty() {
             return Err(empty("DocsPath"));
         }
-        if value.split('/').any(|segment| segment == "..") {
+        if value.contains('\x00') {
+            return Err(ValidationError::InvalidFormat {
+                field: "DocsPath".into(),
+                reason: "path must not contain null bytes".into(),
+            });
+        }
+        if std::path::Path::new(&value)
+            .components()
+            .any(|component| component == Component::ParentDir)
+        {
             return Err(ValidationError::InvalidFormat {
                 field: "DocsPath".into(),
                 reason: "path traversal is not allowed".into(),

@@ -119,12 +119,47 @@ pub trait DocStore: Send + Sync {
         latest_sha: &CommitSha,
     ) -> Result<u64, DocStoreError>;
 
+    /// Removes all `blame_cache` rows for a file that has been deleted from
+    /// the repository. Called when a path appears in `deleted_paths` during
+    /// incremental sync to prevent indefinite accumulation of orphaned rows.
+    async fn delete_blame_cache_for_path(
+        &self,
+        library: &LibraryIdentifier,
+        path: &DocsPath,
+    ) -> Result<(), DocStoreError>;
+
     /// Returns the total number of document chunks stored for a given library.
     ///
     /// Returns `0` when the library has no indexed documents (not an error).
     async fn count_documents_by_library(
         &self,
         library: &LibraryIdentifier,
+    ) -> Result<u64, DocStoreError>;
+
+    /// Returns the distinct `DocsPath` values (file-level paths) of all
+    /// document chunks stored for a given library.
+    ///
+    /// Each path appears at most once regardless of how many chunk_index rows
+    /// it has. Returns an empty `Vec` when the library has no indexed documents.
+    ///
+    /// Used by force-mode sync to compute deleted-file sets: files that are in
+    /// the DB but no longer present on the filesystem are treated as deleted
+    /// and their chunks are removed.
+    async fn list_document_paths_by_library(
+        &self,
+        library: &LibraryIdentifier,
+    ) -> Result<Vec<DocsPath>, DocStoreError>;
+
+    /// Returns the total number of document chunks for a given file path within
+    /// a library.
+    ///
+    /// Returns `0` when no chunks are stored for that path (not an error).
+    /// Used to populate `chunk_count` in the MCP `read` tool response so that
+    /// callers know whether to request additional chunks.
+    async fn count_chunks_by_path(
+        &self,
+        library: &LibraryIdentifier,
+        path: &DocsPath,
     ) -> Result<u64, DocStoreError>;
 
     /// Queries `metrics_events` and returns aggregate statistics for the

@@ -29,7 +29,6 @@ impl AdocMapper {
         }
 
         let mut reader = Reader::from_reader(xml_bytes);
-        reader.config_mut().trim_text(true);
 
         let mut state = MapperState::default();
 
@@ -85,11 +84,15 @@ impl AdocMapper {
             }
         }
 
+        let code_blocks = state.code_blocks;
+        let function_signatures =
+            super::citation_extractor::extract_function_signatures(&code_blocks);
         Ok(ParsedDocument {
             title: state.title,
             headings: state.headings,
             plain_text: normalize_plain_text(&state.plain_text),
-            code_blocks: state.code_blocks,
+            code_blocks,
+            function_signatures,
         })
     }
 }
@@ -144,7 +147,10 @@ impl MapperState {
         let popped = self.element_stack.pop();
         match local_name {
             "programlisting" | "screen" | "literallayout" => {
-                let content = std::mem::take(&mut self.code_buffer);
+                let mut content = std::mem::take(&mut self.code_buffer);
+                if !content.is_empty() && !content.ends_with('\n') {
+                    content.push('\n');
+                }
                 let language = self.code_language.take();
                 self.code_blocks.push(CodeBlock {
                     language,

@@ -109,6 +109,23 @@ impl Cloner for Git2Cloner {
         };
         self.run_once(operation, self.git_timeout).await
     }
+
+    async fn fetch_and_checkout(
+        &self,
+        repo_path: &Path,
+        branch: &str,
+        docs_path: &DocsPath,
+        target_sha: &CommitSha,
+    ) -> Result<(), ClonerError> {
+        let operation = GitOperation::FetchAndCheckout {
+            repo_path: repo_path.to_path_buf(),
+            branch: branch.to_string(),
+            docs_path: normalize_docs_path(docs_path.as_str()),
+            target_sha: target_sha.as_str().to_string(),
+            token: self.token.clone(),
+        };
+        self.run_once(operation, self.git_timeout).await
+    }
 }
 
 impl Git2Cloner {
@@ -168,6 +185,13 @@ enum GitOperation {
         to_sha: String,
         docs_path: String,
     },
+    FetchAndCheckout {
+        repo_path: PathBuf,
+        branch: String,
+        docs_path: String,
+        target_sha: String,
+        token: Option<String>,
+    },
 }
 
 trait BlockingGitOperation<T> {
@@ -206,6 +230,9 @@ impl BlockingGitOperation<CommitSha> for GitOperation {
                 token.as_deref(),
             ),
             GitOperation::DiffPaths { .. } => unreachable!("diff_paths returns Vec<DocsPath>"),
+            GitOperation::FetchAndCheckout { .. } => {
+                unreachable!("fetch_and_checkout returns ()")
+            }
         }
     }
 }
@@ -219,8 +246,36 @@ impl BlockingGitOperation<Vec<DocsPath>> for GitOperation {
                 to_sha,
                 docs_path,
             } => diff_paths_blocking(&repo_path, &from_sha, &to_sha, &docs_path, timeout),
-            GitOperation::Clone { .. } | GitOperation::FetchHead { .. } => {
-                unreachable!("clone/fetch_head return CommitSha")
+            GitOperation::Clone { .. }
+            | GitOperation::FetchHead { .. }
+            | GitOperation::FetchAndCheckout { .. } => {
+                unreachable!("clone/fetch_head/fetch_and_checkout do not return Vec<DocsPath>")
+            }
+        }
+    }
+}
+
+impl BlockingGitOperation<()> for GitOperation {
+    fn run(self, timeout: Duration) -> Result<(), ClonerError> {
+        match self {
+            GitOperation::FetchAndCheckout {
+                repo_path,
+                branch,
+                docs_path,
+                target_sha,
+                token,
+            } => fetch_and_checkout_blocking(
+                &repo_path,
+                &branch,
+                &docs_path,
+                &target_sha,
+                timeout,
+                token.as_deref(),
+            ),
+            GitOperation::Clone { .. }
+            | GitOperation::FetchHead { .. }
+            | GitOperation::DiffPaths { .. } => {
+                unreachable!("clone/fetch_head/diff_paths do not return ()")
             }
         }
     }
@@ -446,6 +501,74 @@ fn collect_diff_paths(
             | Delta::Conflicted => {}
         }
     }
+    Ok(())
+}
+
+fn fetch_and_checkout_blocking(
+    repo_path: &Path,
+    branch: &str,
+    docs_path: &str,
+    target_sha: &str,
+    timeout: Duration,
+    token: Option<&str>,
+) -> Result<(), ClonerError> {
+    with_git_network_timeout(timeout, || {
+        let deadline = Instant::now() + timeout;
+        fetch_and_checkout_inner(repo_path, branch, docs_path, target_sha, deadline, token)
+    })
+}
+
+fn fetch_and_checkout_inner(
+    repo_path: &Path,
+    branch: &str,
+    docs_path: &str,
+    target_sha: &str,
+    deadline: Instant,
+    token: Option<&str>,
+) -> Result<(), ClonerError> {
+    let repo_path_str = repo_path.display().to_string();
+    let repo = Repository::open(repo_path)
+        .map_err(|err| map_git_error(err, &repo_path_str, CLONE_TIMEOUT_SECONDS))?;
+
+    let mut remote = repo
+        .find_remote("origin")
+        .map_err(|err| map_git_error(err, &repo_path_str, CLONE_TIMEOUT_SECONDS))?;
+
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+    let mut fetch_options = FetchOptions::new();
+    fetch_options.remote_callbacks(remote_callbacks(deadline, token.map(str::to_string)));
+
+    remote
+        .fetch(&[refspec.as_str()], Some(&mut fetch_options), None)
+        .map_err(|err| {
+            map_git_error_at_deadline(err, &repo_path_str, CLONE_TIMEOUT_SECONDS, deadline)
+        })?;
+    ensure_not_timed_out(deadline, CLONE_TIMEOUT_SECONDS)?;
+
+    let target_oid = if target_sha.len() == 40 {
+        Oid::from_str(target_sha)
+            .map_err(|err| map_git_error(err, &repo_path_str, CLONE_TIMEOUT_SECONDS))?
+    } else {
+        repo.find_commit_by_prefix(target_sha)
+            .map_err(|err| map_git_error(err, &repo_path_str, CLONE_TIMEOUT_SECONDS))?
+            .id()
+    };
+
+    let commit = repo
+        .find_commit(target_oid)
+        .map_err(|err| map_git_error(err, &repo_path_str, CLONE_TIMEOUT_SECONDS))?;
+
+    repo.set_head_detached(target_oid)
+        .map_err(|err| map_git_error(err, &repo_path_str, CLONE_TIMEOUT_SECONDS))?;
+
+    let mut checkout = CheckoutBuilder::new();
+    checkout.force().path(pathspec_for_docs_path(docs_path));
+    repo.checkout_tree(commit.as_object(), Some(&mut checkout))
+        .map_err(|err| {
+            map_git_error_at_deadline(err, &repo_path_str, CLONE_TIMEOUT_SECONDS, deadline)
+        })?;
+
+    ensure_not_timed_out(deadline, CLONE_TIMEOUT_SECONDS)?;
     Ok(())
 }
 

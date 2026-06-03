@@ -3,7 +3,8 @@ use std::path::Path;
 use async_trait::async_trait;
 
 use crate::{
-    BaseUrl, Chunk, CommitSha, DocsPath, Document, Embedding, LibraryIdentifier, ValidationError,
+    BaseUrl, Chunk, CommitSha, DocsPath, Document, Embedding, FunctionSignature, LibraryIdentifier,
+    ValidationError,
 };
 
 #[cfg_attr(feature = "mock", mockall::automock)]
@@ -30,6 +31,14 @@ pub trait Cloner: Send + Sync {
         to_sha: &CommitSha,
         docs_path: &DocsPath,
     ) -> Result<Vec<DocsPath>, ClonerError>;
+
+    async fn fetch_and_checkout(
+        &self,
+        repo_path: &Path,
+        branch: &str,
+        docs_path: &DocsPath,
+        target_sha: &CommitSha,
+    ) -> Result<(), ClonerError>;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -60,6 +69,17 @@ pub struct ParsedDocument {
     pub headings: Vec<String>,
     pub plain_text: String,
     pub code_blocks: Vec<CodeBlock>,
+    /// Function/type signatures extracted from `code_blocks` by the parser
+    /// (infrastructure side, via `CitationExtractor` / tree-sitter).
+    ///
+    /// Domain code such as `ChunkingService` must NOT re-extract these (that
+    /// would require a parser dependency it is not allowed to have); it only
+    /// routes the already-extracted signatures onto the chunks that contain
+    /// code. Per-chunk attribution is document-granular in v1 (every code-
+    /// bearing chunk receives the document's signature set) — precise per-code-
+    /// block routing is a follow-up, mirroring the per-chunk line-range note in
+    /// `ChunkingService`.
+    pub function_signatures: Vec<FunctionSignature>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

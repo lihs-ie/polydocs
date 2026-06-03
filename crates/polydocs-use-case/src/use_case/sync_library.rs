@@ -177,7 +177,7 @@ where
                         library: library_name,
                         changed_file_count: 0,
                         added_chunk_count: 0,
-                        removed_chunk_count: 0,
+                        removed_file_count: 0,
                         new_sha: new_sha.as_str().to_string(),
                         skipped_file_count: 0,
                         elapsed_ms: start.elapsed().as_millis() as u64,
@@ -186,9 +186,16 @@ where
             }
         }
 
-        // Step 3: Get changed paths via docs_path-filtered diff (or all files on
-        //         full rebuild / first sync).
+        // Step 3: Fetch and update the local clone to new_sha before diffing
+        //         and parsing. Without this, diff_paths cannot find new commits
+        //         in the local graph and filesystem files remain stale.
         let repo_path = self.clone_root.join(library.identifier.as_str());
+        self.cloner
+            .fetch_and_checkout(&repo_path, &library.branch, &library.docs_path, &new_sha)
+            .await?;
+
+        // Step 4: Get changed paths via docs_path-filtered diff (or all files on
+        //         full rebuild / first sync).
         let changed_paths = self
             .get_changed_paths(&library, &repo_path, &new_sha, force)
             .await?;
@@ -197,7 +204,7 @@ where
         let docs_dir = repo_path.join(library.docs_path.as_str());
         let (existing_paths, deleted_paths) = partition_changed_paths(&changed_paths, &docs_dir);
 
-        let deleted_count = deleted_paths.len() as i64;
+        let deleted_count = deleted_paths.len();
 
         // Step 4: Parse + Chunk + Embed changed files (transaction-external CPU/I/O)
         let extensions = default_extensions();
@@ -280,6 +287,17 @@ where
         self.unit_of_work
             .execute(Box::new(move |repos| {
                 Box::pin(async move {
+                    // Delete-before-write: clear existing chunks for every
+                    // re-indexed file first so a file that now produces fewer
+                    // chunks leaves no stale surplus rows behind (BUG3).
+                    for path in &existing_paths {
+                        repos
+                            .writer()
+                            .delete_documents_by_path(&library_identifier, path)
+                            .await
+                            .map_err(|error| UnitOfWorkError::Operation(error.to_string()))?;
+                    }
+
                     // Write new/updated documents.
                     repos
                         .writer()
@@ -287,11 +305,16 @@ where
                         .await
                         .map_err(|error| UnitOfWorkError::Operation(error.to_string()))?;
 
-                    // Remove chunks for deleted files.
+                    // Remove chunks for deleted files and clean up their blame_cache rows.
                     for path in &deleted_paths {
                         repos
                             .writer()
                             .delete_documents_by_path(&library_identifier, path)
+                            .await
+                            .map_err(|error| UnitOfWorkError::Operation(error.to_string()))?;
+                        repos
+                            .doc_store()
+                            .delete_blame_cache_for_path(&library_identifier, path)
                             .await
                             .map_err(|error| UnitOfWorkError::Operation(error.to_string()))?;
                     }
@@ -325,7 +348,7 @@ where
             library: library_name,
             changed_file_count,
             added_chunk_count,
-            removed_chunk_count: -deleted_count,
+            removed_file_count: deleted_count as u64,
             new_sha: new_sha.as_str().to_string(),
             skipped_file_count,
             elapsed_ms,
@@ -345,14 +368,41 @@ where
         force: bool,
     ) -> Result<Vec<DocsPath>, SyncLibraryUseCaseError> {
         if force || library.last_synced_sha.is_none() {
-            // Full rebuild: collect all files under docs_path.
+            // Full rebuild: collect every file currently present under docs_path.
+            // Paths are docs-dir-relative ("guide.md"), matching how
+            // `collect_and_parse_files` keys parsed files and how rows are stored
+            // in `documents.path`. Prefixing with `docs_path` here would make
+            // `partition_changed_paths` join a doubled prefix
+            // ("<docs_dir>/docs/guide.md"), classify every file as deleted, and
+            // re-index nothing.
             let docs_dir = repo_path.join(library.docs_path.as_str());
-            let all_files =
-                collect_docs_paths(&docs_dir, &default_extensions(), &library.docs_path);
-            return Ok(all_files);
+            let mut changed: Vec<DocsPath> =
+                collect_files_recursive(&docs_dir, &default_extensions())
+                    .into_iter()
+                    .filter_map(|entry_path| {
+                        let relative = entry_path.strip_prefix(&docs_dir).ok()?;
+                        DocsPath::new(relative.to_string_lossy()).ok()
+                    })
+                    .collect();
+
+            // Files tracked in the DB but no longer present on disk are deleted
+            // files; include them so `partition_changed_paths` routes them to the
+            // deleted set and their chunks are removed.
+            let tracked = self
+                .doc_store
+                .list_document_paths_by_library(&library.identifier)
+                .await?;
+            for path in tracked {
+                if !changed.contains(&path) {
+                    changed.push(path);
+                }
+            }
+            return Ok(changed);
         }
 
-        let old_sha = library.last_synced_sha.as_ref().unwrap();
+        let Some(old_sha) = library.last_synced_sha.as_ref() else {
+            return Ok(vec![]);
+        };
         let changed = self
             .cloner
             .diff_paths(repo_path, old_sha, new_sha, &library.docs_path)
@@ -394,48 +444,6 @@ fn partition_changed_paths(
     }
 
     (existing, deleted)
-}
-
-/// Recursively collects all `DocsPath` values under `docs_dir` filtered by extension.
-fn collect_docs_paths(
-    docs_dir: &std::path::Path,
-    extensions: &[String],
-    prefix: &DocsPath,
-) -> Vec<DocsPath> {
-    let mut result = Vec::new();
-    if !docs_dir.is_dir() {
-        return result;
-    }
-    let Ok(entries) = std::fs::read_dir(docs_dir) else {
-        return result;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            let dir_name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            let sub_prefix_str = format!("{}/{}", prefix.as_str(), dir_name);
-            if let Ok(sub_prefix) = DocsPath::new(&sub_prefix_str) {
-                result.extend(collect_docs_paths(&path, extensions, &sub_prefix));
-            }
-        } else if let Some(ext) = path.extension().and_then(|os| os.to_str()) {
-            if extensions.iter().any(|allowed| allowed == ext) {
-                let file_name = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-                let full = format!("{}/{}", prefix.as_str(), file_name);
-                if let Ok(docs_path) = DocsPath::new(&full) {
-                    result.push(docs_path);
-                }
-            }
-        }
-    }
-    result
 }
 
 /// Walks `docs_dir`, filters by `extensions`, and parses each file. Returns the
@@ -661,7 +669,6 @@ fn build_documents_without_embed(
     last_updated_per_file: &HashMap<DocsPath, DateTime<Utc>>,
 ) -> Result<Vec<Document>, SyncLibraryUseCaseError> {
     let mut documents = Vec::new();
-    let mut sequential_identifier: i64 = 1;
 
     for (file_path, chunks) in chunks_per_file {
         let last_updated = last_updated_per_file
@@ -671,7 +678,7 @@ fn build_documents_without_embed(
         for chunk in chunks {
             let document_url = build_document_url(base_url, docs_path, file_path);
             let document = Document::new(
-                DocumentIdentifier::from(sequential_identifier),
+                DocumentIdentifier::from(0i64),
                 library_identifier.clone(),
                 file_path.clone(),
                 chunk.chunk_index,
@@ -685,7 +692,6 @@ fn build_documents_without_embed(
                 None,
             );
             documents.push(document);
-            sequential_identifier += 1;
         }
     }
 
@@ -724,7 +730,6 @@ async fn build_documents_with_embed(
     };
 
     let mut documents = Vec::new();
-    let mut sequential_identifier: i64 = 1;
     let mut embedding_index = 0;
 
     for (file_path, chunks) in chunks_per_file {
@@ -738,7 +743,7 @@ async fn build_documents_with_embed(
 
             let document_url = build_document_url(base_url, docs_path, file_path);
             let document = Document::new(
-                DocumentIdentifier::from(sequential_identifier),
+                DocumentIdentifier::from(0i64),
                 library_identifier.clone(),
                 file_path.clone(),
                 chunk.chunk_index,
@@ -752,7 +757,6 @@ async fn build_documents_with_embed(
                 embedding,
             );
             documents.push(document);
-            sequential_identifier += 1;
         }
     }
 
@@ -1163,6 +1167,7 @@ mod collect_and_parse_files_tests {
                 headings: vec![],
                 plain_text: String::new(),
                 code_blocks: vec![],
+                function_signatures: vec![],
             })
         }
 

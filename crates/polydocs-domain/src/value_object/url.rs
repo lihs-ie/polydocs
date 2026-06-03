@@ -8,6 +8,12 @@ pub struct BaseUrl(String);
 impl BaseUrl {
     pub fn new(value: impl Into<String>) -> Result<Self, ValidationError> {
         let value = value.into();
+        if value.contains('\x00') {
+            return Err(ValidationError::InvalidFormat {
+                field: "BaseUrl".into(),
+                reason: "URL must not contain null bytes".into(),
+            });
+        }
         if !value.starts_with("https://") {
             return Err(ValidationError::InvalidFormat {
                 field: "BaseUrl".into(),

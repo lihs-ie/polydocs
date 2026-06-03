@@ -149,6 +149,20 @@ impl Default for CitationExtractor {
     }
 }
 
+/// Extracts all function signatures from a slice of code blocks using a
+/// freshly-constructed [`CitationExtractor`].
+///
+/// Parsers call this when building a [`ParsedDocument`] so the domain layer
+/// receives already-extracted signatures while the tree-sitter dependency
+/// stays in the infrastructure layer (ADR-001 / DIP). Returns early without
+/// constructing the (non-trivial) extractor when there are no code blocks.
+pub fn extract_function_signatures(code_blocks: &[CodeBlock]) -> Vec<FunctionSignature> {
+    if code_blocks.is_empty() {
+        return Vec::new();
+    }
+    CitationExtractor::new().extract_from_blocks(code_blocks)
+}
+
 // ── Core extraction logic ─────────────────────────────────────────────────────
 
 /// Parses `source` with `language`, runs `query`, and collects signatures by

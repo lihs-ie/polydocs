@@ -95,11 +95,34 @@ impl DocStore for FakeDocStore {
         unimplemented!()
     }
 
+    async fn delete_blame_cache_for_path(
+        &self,
+        _: &LibraryIdentifier,
+        _: &DocsPath,
+    ) -> Result<(), DocStoreError> {
+        unimplemented!()
+    }
+
     async fn count_documents_by_library(
         &self,
         _library: &LibraryIdentifier,
     ) -> Result<u64, DocStoreError> {
         Ok(0)
+    }
+
+    async fn list_document_paths_by_library(
+        &self,
+        _library: &LibraryIdentifier,
+    ) -> Result<Vec<DocsPath>, DocStoreError> {
+        unimplemented!()
+    }
+
+    async fn count_chunks_by_path(
+        &self,
+        _library: &LibraryIdentifier,
+        _path: &DocsPath,
+    ) -> Result<u64, DocStoreError> {
+        unimplemented!()
     }
 
     async fn get_metrics_summary(

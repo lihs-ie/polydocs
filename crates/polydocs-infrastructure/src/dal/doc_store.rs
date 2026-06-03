@@ -7,10 +7,7 @@ use polydocs_domain::{
     Document, DocumentIdentifier, FunctionSignature, Library, LibraryIdentifier, LibraryName,
     MetricsSummary, StalenessThresholds, Title, Url,
 };
-use rusqlite::{
-    Connection, OptionalExtension, params, params_from_iter,
-    types::{ToSql, Value},
-};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, MutexGuard};
 
@@ -112,6 +109,31 @@ impl DocStore for SqliteDocStore {
             return Ok(vec![]);
         }
 
+        // Sanitize the user query for FTS5: split on whitespace and wrap each
+        // token in double-quotes. FTS5 then treats every token as a literal
+        // phrase joined by implicit AND, which (a) stops metacharacters
+        // (`.`, `:`, `*`, `OR`, `AND`, parentheses, etc.) from raising parse
+        // errors on ordinary user-facing search strings, while (b) preserving
+        // multi-term AND semantics and BM25 ranking instead of collapsing the
+        // whole query into one rigid phrase. Tokens with no alphanumeric
+        // content (e.g. a bare ":>") are dropped so a symbol-only query
+        // degrades to an empty result set rather than an FTS5 syntax error.
+        let sanitized_query = query
+            .split_whitespace()
+            .filter_map(|token| {
+                let cleaned = token.replace('"', "");
+                if cleaned.chars().any(|character| character.is_alphanumeric()) {
+                    Some(format!("\"{cleaned}\""))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        if sanitized_query.is_empty() {
+            return Ok(vec![]);
+        }
+
         let _transaction_guard = self.transaction_guard().await;
         let conn = self.connection.lock().await;
         let mut results = Vec::new();
@@ -128,9 +150,10 @@ impl DocStore for SqliteDocStore {
                     )
                     .map_err(|err| map_sqlite_error(err, Some(query)))?;
                 let rows = statement
-                    .query_map(params![query, library.as_str(), limit as i64], |row| {
-                        Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
-                    })
+                    .query_map(
+                        params![sanitized_query, library.as_str(), limit as i64],
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?)),
+                    )
                     .map_err(|err| map_sqlite_error(err, Some(query)))?;
                 for row in rows {
                     let (identifier, score) =
@@ -149,7 +172,7 @@ impl DocStore for SqliteDocStore {
                     )
                     .map_err(|err| map_sqlite_error(err, Some(query)))?;
                 let rows = statement
-                    .query_map(params![query, limit as i64], |row| {
+                    .query_map(params![sanitized_query, limit as i64], |row| {
                         Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
                     })
                     .map_err(|err| map_sqlite_error(err, Some(query)))?;
@@ -203,11 +226,6 @@ impl DocStore for SqliteDocStore {
             .map_err(|err| map_sqlite_error(err, None))?
             .into_iter()
             .collect::<Result<Vec<_>, _>>()?;
-        if fetched.len() != documents.len() {
-            return Err(DocStoreError::Corruption {
-                detail: "fetch_documents result count did not match requested identifiers".into(),
-            });
-        }
         Ok(fetched)
     }
 
@@ -238,11 +256,6 @@ impl DocStore for SqliteDocStore {
     ) -> Result<(), DocStoreError> {
         let _transaction_guard = self.transaction_guard().await;
         let conn = self.connection.lock().await;
-        delete_vectors_for_documents(
-            &conn,
-            "SELECT id FROM documents WHERE library = ?1 AND path = ?2",
-            &[&library.as_str() as &dyn ToSql, &path.as_str()],
-        )?;
         conn.execute(
             "DELETE FROM documents WHERE library = ?1 AND path = ?2",
             params![library.as_str(), path.as_str()],
@@ -333,11 +346,6 @@ impl DocStore for SqliteDocStore {
     async fn delete_library(&self, identifier: &LibraryIdentifier) -> Result<(), DocStoreError> {
         let _transaction_guard = self.transaction_guard().await;
         let conn = self.connection.lock().await;
-        delete_vectors_for_documents(
-            &conn,
-            "SELECT id FROM documents WHERE library = ?1",
-            &[&identifier.as_str() as &dyn ToSql],
-        )?;
         conn.execute(
             "DELETE FROM libraries WHERE name = ?1",
             [identifier.as_str()],
@@ -405,6 +413,21 @@ impl DocStore for SqliteDocStore {
         Ok(deleted as u64)
     }
 
+    async fn delete_blame_cache_for_path(
+        &self,
+        library: &LibraryIdentifier,
+        path: &DocsPath,
+    ) -> Result<(), DocStoreError> {
+        let _transaction_guard = self.transaction_guard().await;
+        let conn = self.connection.lock().await;
+        conn.execute(
+            "DELETE FROM blame_cache WHERE library = ?1 AND file_path = ?2",
+            params![library.as_str(), path.as_str()],
+        )
+        .map_err(|err| map_sqlite_error(err, None))?;
+        Ok(())
+    }
+
     async fn count_documents_by_library(
         &self,
         library: &LibraryIdentifier,
@@ -415,6 +438,44 @@ impl DocStore for SqliteDocStore {
             .query_row(
                 "SELECT COUNT(*) FROM documents WHERE library = ?1",
                 params![library.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|err| map_sqlite_error(err, None))?;
+        Ok(count as u64)
+    }
+
+    async fn list_document_paths_by_library(
+        &self,
+        library: &LibraryIdentifier,
+    ) -> Result<Vec<DocsPath>, DocStoreError> {
+        let _transaction_guard = self.transaction_guard().await;
+        let conn = self.connection.lock().await;
+        let mut statement = conn
+            .prepare("SELECT DISTINCT path FROM documents WHERE library = ?1 ORDER BY path")
+            .map_err(|err| map_sqlite_error(err, None))?;
+        let rows = statement
+            .query_map(params![library.as_str()], |row| row.get::<_, String>(0))
+            .map_err(|err| map_sqlite_error(err, None))?;
+        let paths = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| map_sqlite_error(err, None))?
+            .into_iter()
+            .filter_map(|path_str| DocsPath::new(&path_str).ok())
+            .collect();
+        Ok(paths)
+    }
+
+    async fn count_chunks_by_path(
+        &self,
+        library: &LibraryIdentifier,
+        path: &DocsPath,
+    ) -> Result<u64, DocStoreError> {
+        let _transaction_guard = self.transaction_guard().await;
+        let conn = self.connection.lock().await;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM documents WHERE library = ?1 AND path = ?2",
+                params![library.as_str(), path.as_str()],
                 |row| row.get(0),
             )
             .map_err(|err| map_sqlite_error(err, None))?;
@@ -437,7 +498,7 @@ impl DocStore for SqliteDocStore {
                 params![window_hours],
                 |row| row.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|err| map_sqlite_error(err, None))?;
 
         // Latency values (ms) for all search events sorted for percentile calc.
         let latencies: Vec<f64> = {
@@ -480,7 +541,7 @@ impl DocStore for SqliteDocStore {
                 params![window_hours],
                 |row| row.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|err| map_sqlite_error(err, None))?;
 
         Ok(MetricsSummary {
             search_count: search_count as u64,
@@ -489,26 +550,6 @@ impl DocStore for SqliteDocStore {
             index_error_count: index_error_count as u64,
         })
     }
-}
-
-fn delete_vectors_for_documents(
-    conn: &Connection,
-    select_sql: &str,
-    params: &[&dyn ToSql],
-) -> Result<(), DocStoreError> {
-    let identifiers = conn
-        .prepare(select_sql)
-        .and_then(|mut statement| {
-            statement
-                .query_map(params, |row| row.get::<_, i64>(0))?
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .map_err(|err| map_sqlite_error(err, None))?;
-    for identifier in identifiers {
-        conn.execute("DELETE FROM documents_vec WHERE doc_id = ?1", [identifier])
-            .map_err(|err| map_sqlite_error(err, None))?;
-    }
-    Ok(())
 }
 
 fn document_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Document, DocStoreError>> {

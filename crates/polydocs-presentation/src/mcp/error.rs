@@ -10,7 +10,6 @@ pub enum McpErrorKind {
     AuthenticationFailed,
     AlreadyExists,
     OfflineModeActive,
-    EmbeddingUnavailable,
     InvalidParams,
     StorageFailure,
     Internal,
@@ -64,11 +63,6 @@ pub fn map_error(kind: McpErrorKind) -> McpError {
             code: 1005,
             polydocs_code: "OFFLINE_MODE",
             message: "Offline mode active",
-        },
-        McpErrorKind::EmbeddingUnavailable => McpError {
-            code: 0,
-            polydocs_code: "DEGRADED",
-            message: "DEGRADED: embedding unavailable; search continues in FTS5-only mode",
         },
         McpErrorKind::InvalidParams => McpError {
             code: -32602,
