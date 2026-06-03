@@ -11,9 +11,9 @@ mod tests {
     use std::sync::Arc;
 
     use polydocs_domain::{
-        BaseUrl, ClonerError, CommitSha, DocsPath, Library, LibraryIdentifier, LibraryName,
-        MockCloner, MockDocStore, MockEmbedder, MockParserRegistry, MockUnitOfWork,
-        MockUnitOfWorkRepositories, StalenessThresholds,
+        BaseUrl, ClonerError, CommitSha, DocsPath, GitClient, Library, LibraryIdentifier,
+        LibraryName, MockCloner, MockDocStore, MockEmbedder, MockGitClient, MockParserRegistry,
+        MockUnitOfWork, MockUnitOfWorkRepositories, StalenessThresholds,
     };
 
     use crate::dto::AddLibraryInput;
@@ -84,6 +84,7 @@ mod tests {
             Arc::new(MockEmbedder::new()),
             Arc::new(MockDocStore::new()),
             std::env::temp_dir(),
+            Arc::new(MockGitClient::new()) as Arc<dyn GitClient>,
         )
     }
 
@@ -159,6 +160,7 @@ mod tests {
             Arc::new(MockEmbedder::new()),
             Arc::new(read_doc_store),
             std::env::temp_dir(),
+            Arc::new(MockGitClient::new()) as Arc<dyn GitClient>,
         );
 
         let registry = TrustRegistryStub::empty();
@@ -213,6 +215,7 @@ mod tests {
             Arc::new(MockEmbedder::new()),
             Arc::new(read_doc_store),
             temp_dir.path().to_path_buf(),
+            Arc::new(MockGitClient::new()) as Arc<dyn GitClient>,
         );
 
         // github.com is trusted
@@ -273,6 +276,7 @@ mod tests {
             Arc::new(MockEmbedder::new()),
             Arc::new(read_doc_store),
             std::env::temp_dir(),
+            Arc::new(MockGitClient::new()) as Arc<dyn GitClient>,
         );
 
         // github.com is trusted in the registry
@@ -510,6 +514,7 @@ mod tests {
             Arc::new(MockEmbedder::new()),
             Arc::new(read_doc_store),
             std::env::temp_dir(),
+            Arc::new(MockGitClient::new()) as Arc<dyn GitClient>,
         );
 
         let registry = TrustRegistryStub::with_origins(["https://github.com"]);

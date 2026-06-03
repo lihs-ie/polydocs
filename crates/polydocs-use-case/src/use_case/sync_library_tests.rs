@@ -7,9 +7,9 @@ mod tests {
     use std::sync::Arc;
 
     use polydocs_domain::{
-        BaseUrl, ClonerError, CommitSha, DocsPath, Library, LibraryIdentifier, LibraryName,
-        MockCloner, MockDocStore, MockEmbedder, MockParserRegistry, MockUnitOfWork,
-        MockUnitOfWorkRepositories, MockWriter, StalenessThresholds,
+        BaseUrl, ClonerError, CommitSha, DocsPath, GitClient, Library, LibraryIdentifier,
+        LibraryName, MockCloner, MockDocStore, MockEmbedder, MockGitClient, MockParserRegistry,
+        MockUnitOfWork, MockUnitOfWorkRepositories, MockWriter, StalenessThresholds,
     };
 
     use crate::dto::SyncLibraryInput;
@@ -64,6 +64,7 @@ mod tests {
             Arc::new(MockEmbedder::new()),
             Arc::new(doc_store),
             std::env::temp_dir(),
+            Arc::new(MockGitClient::new()) as Arc<dyn GitClient>,
         )
     }
 
@@ -83,6 +84,7 @@ mod tests {
             Arc::new(MockEmbedder::new()),
             Arc::new(MockDocStore::new()),
             std::env::temp_dir(),
+            Arc::new(MockGitClient::new()) as Arc<dyn GitClient>,
         )
         .with_offline(true);
 

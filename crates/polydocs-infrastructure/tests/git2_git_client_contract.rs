@@ -75,6 +75,17 @@ async fn git_client_blames_file_and_persists_result_to_db() {
         .expect("query blame")
         .expect("persisted blame");
     assert_eq!(persisted.blame_lines, entry.blame_lines);
+
+    let row_count: i64 = store
+        .connection()
+        .lock()
+        .await
+        .query_row("SELECT COUNT(*) FROM blame_cache", [], |row| row.get(0))
+        .expect("blame_cache row count");
+    assert!(
+        row_count >= 1,
+        "blame_cache should have at least one row after blame, got {row_count}"
+    );
 }
 
 #[tokio::test]

@@ -13,7 +13,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OnceCell};
 
-use polydocs_domain::{Embedder, RrfParameters};
+use polydocs_domain::{Embedder, GitClient, RrfParameters};
 use polydocs_infrastructure::{
     dal::{SqliteDocStore, SqliteUnitOfWork, SqliteVecStore},
     embed::{CandleEmbedder, NullEmbedder, mini_lm_model_directory},
@@ -261,6 +261,7 @@ impl Infrastructure {
             Arc::new(self.ensure_embedder().await),
             Arc::clone(&self.doc_store),
             self.clone_root.clone(),
+            Arc::clone(&self.git_client) as Arc<dyn GitClient>,
         )
     }
 
@@ -281,6 +282,7 @@ impl Infrastructure {
             Arc::new(self.ensure_embedder().await),
             Arc::clone(&self.doc_store),
             self.clone_root.clone(),
+            Arc::clone(&self.git_client) as Arc<dyn GitClient>,
         )
     }
 
@@ -324,6 +326,7 @@ impl Infrastructure {
             Arc::new(self.ensure_embedder().await),
             Arc::clone(&self.doc_store),
             self.clone_root.clone(),
+            Arc::clone(&self.git_client) as Arc<dyn GitClient>,
         )
     }
 

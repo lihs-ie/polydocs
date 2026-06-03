@@ -8,9 +8,10 @@ mod tests {
     use std::sync::Arc;
 
     use polydocs_domain::{
-        BaseUrl, ClonerError, CommitSha, DocsPath, Library, LibraryIdentifier, LibraryName,
-        MockCloner, MockDocStore, MockEmbedder, MockParserRegistry, MockUnitOfWork,
-        MockUnitOfWorkRepositories, MockWriter, Preset, PresetIdentifier, StalenessThresholds,
+        BaseUrl, ClonerError, CommitSha, DocsPath, GitClient, Library, LibraryIdentifier,
+        LibraryName, MockCloner, MockDocStore, MockEmbedder, MockGitClient, MockParserRegistry,
+        MockUnitOfWork, MockUnitOfWorkRepositories, MockWriter, Preset, PresetIdentifier,
+        StalenessThresholds,
     };
 
     use crate::dto::AddLibraryInput;
@@ -137,6 +138,7 @@ mod tests {
             Arc::new(MockEmbedder::new()),
             Arc::new(MockDocStore::new()),
             std::env::temp_dir(),
+            Arc::new(MockGitClient::new()) as Arc<dyn GitClient>,
         );
 
         let preset_registry = MockPresetRegistryStub::empty();
@@ -170,6 +172,7 @@ mod tests {
             Arc::new(MockEmbedder::new()),
             Arc::new(read_doc_store),
             std::env::temp_dir(),
+            Arc::new(MockGitClient::new()) as Arc<dyn GitClient>,
         );
 
         let preset_registry = MockPresetRegistryStub::with_preset(preset);
@@ -195,6 +198,7 @@ mod tests {
             Arc::new(MockEmbedder::new()),
             Arc::new(MockDocStore::new()),
             std::env::temp_dir(),
+            Arc::new(MockGitClient::new()) as Arc<dyn GitClient>,
         );
 
         let preset_registry = MockPresetRegistryStub::empty();
@@ -234,6 +238,7 @@ mod tests {
             Arc::new(MockEmbedder::new()),
             Arc::new(MockDocStore::new()),
             std::env::temp_dir(),
+            Arc::new(MockGitClient::new()) as Arc<dyn GitClient>,
         );
 
         let preset_registry = MockPresetRegistryStub::empty(); // no trusted origins
@@ -259,6 +264,7 @@ mod tests {
             Arc::new(MockEmbedder::new()),
             Arc::new(MockDocStore::new()),
             std::env::temp_dir(),
+            Arc::new(MockGitClient::new()) as Arc<dyn GitClient>,
         );
 
         let preset_registry = MockPresetRegistryStub::empty();
@@ -287,6 +293,7 @@ mod tests {
             Arc::new(MockEmbedder::new()),
             Arc::new(MockDocStore::new()),
             std::env::temp_dir(),
+            Arc::new(MockGitClient::new()) as Arc<dyn GitClient>,
         );
 
         let preset_registry = MockPresetRegistryStub::empty();
@@ -330,6 +337,7 @@ mod tests {
             Arc::new(MockEmbedder::new()),
             Arc::new(read_doc_store),
             std::env::temp_dir(),
+            Arc::new(MockGitClient::new()) as Arc<dyn GitClient>,
         );
 
         // Make the origin "trusted" by putting gitlab.com in trusted_origins.
@@ -374,6 +382,7 @@ mod tests {
             Arc::new(MockEmbedder::new()),
             Arc::new(read_doc_store),
             std::env::temp_dir(),
+            Arc::new(MockGitClient::new()) as Arc<dyn GitClient>,
         );
 
         let input = add_input_for_preset("nextjs");
@@ -425,6 +434,7 @@ mod tests {
             Arc::new(MockEmbedder::new()),
             Arc::new(read_doc_store),
             temp_dir.path().to_path_buf(),
+            Arc::new(MockGitClient::new()) as Arc<dyn GitClient>,
         );
 
         let input = add_input_for_preset("nextjs");
@@ -464,6 +474,7 @@ mod tests {
             Arc::new(MockEmbedder::new()),
             Arc::new(read_doc_store),
             std::env::temp_dir(),
+            Arc::new(MockGitClient::new()) as Arc<dyn GitClient>,
         );
 
         let preset_registry = MockPresetRegistryStub::empty(); // not trusted in registry

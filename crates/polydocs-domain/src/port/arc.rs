@@ -2,9 +2,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use std::path::Path;
+
 use crate::{
     BlameEntry, CommitSha, DocsPath, Document, DocumentIdentifier, Embedder, EmbedderError,
-    Embedding, Library, LibraryIdentifier,
+    Embedding, GitClient, GitClientError, Library, LibraryIdentifier,
 };
 
 use super::{DocStore, DocStoreError, MetricsSummary, VectorStore, VectorStoreError};
@@ -142,6 +144,33 @@ where
         window_hours: u32,
     ) -> Result<MetricsSummary, DocStoreError> {
         self.as_ref().get_metrics_summary(window_hours).await
+    }
+}
+
+#[async_trait]
+impl<T> GitClient for Arc<T>
+where
+    T: GitClient + ?Sized,
+{
+    async fn blame(
+        &self,
+        repo_path: &Path,
+        library: &LibraryIdentifier,
+        file_path: &DocsPath,
+    ) -> Result<BlameEntry, GitClientError> {
+        self.as_ref().blame(repo_path, library, file_path).await
+    }
+
+    async fn log_commits_behind(
+        &self,
+        repo_path: &Path,
+        from_sha: &CommitSha,
+        to_sha: &CommitSha,
+        docs_path: &DocsPath,
+    ) -> Result<u64, GitClientError> {
+        self.as_ref()
+            .log_commits_behind(repo_path, from_sha, to_sha, docs_path)
+            .await
     }
 }
 

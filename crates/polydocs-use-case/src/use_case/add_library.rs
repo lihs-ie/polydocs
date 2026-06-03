@@ -1,11 +1,14 @@
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use chrono::{DateTime, Utc};
 use polydocs_domain::{
     BaseUrl, Chunk, Chunker, ChunkingService, Cloner, DocStore, DocsPath, Document,
-    DocumentIdentifier, Embedder, Library, LibraryIdentifier, LibraryName, ParsedDocument,
-    ParserRegistry, Preset, PresetRegistry, UnitOfWork, UnitOfWorkRepositories, Url,
+    DocumentIdentifier, Embedder, GitClient, Library, LibraryIdentifier, LibraryName,
+    ParsedDocument, ParserRegistry, Preset, PresetRegistry, UnitOfWork, UnitOfWorkRepositories,
+    Url,
 };
 
 use crate::dto::{AddLibraryInput, AddLibraryOutput};
@@ -36,6 +39,7 @@ where
     parser_registry: Arc<ParserReg>,
     embedder: Arc<EmbedPort>,
     doc_store: Arc<DocStorePort>,
+    git_client: Arc<dyn GitClient>,
     chunking_service: ChunkingService,
     clone_root: PathBuf,
 }
@@ -56,6 +60,7 @@ where
         embedder: Arc<EmbedPort>,
         doc_store: Arc<DocStorePort>,
         clone_root: PathBuf,
+        git_client: Arc<dyn GitClient>,
     ) -> Self {
         Self {
             unit_of_work,
@@ -63,6 +68,7 @@ where
             parser_registry,
             embedder,
             doc_store,
+            git_client,
             chunking_service: ChunkingService::default(),
             clone_root,
         }
@@ -171,6 +177,20 @@ where
             })
             .collect();
 
+        // Stage 3.5: File-level staleness — blame each file once (REQ-NF-003
+        // per-file cache lives in the GitClient impl) and record the latest
+        // author-time. `dest` is the clone destination (repo root); the blame
+        // path must be reconstructed as repo-root-relative (see
+        // `file_last_updated`).
+        let last_updated_per_file = build_last_updated_per_file(
+            self.git_client.as_ref(),
+            &dest,
+            &library_identifier,
+            &docs_path,
+            &chunks_per_file,
+        )
+        .await;
+
         // Stage 4: Embed (batch)
         let documents = if input.no_embed {
             build_documents_without_embed(
@@ -178,6 +198,7 @@ where
                 &library_identifier,
                 &base_url,
                 &docs_path,
+                &last_updated_per_file,
             )?
         } else {
             build_documents_with_embed(
@@ -186,6 +207,7 @@ where
                 &base_url,
                 &docs_path,
                 self.embedder.as_ref(),
+                &last_updated_per_file,
             )
             .await?
         };
@@ -259,6 +281,7 @@ where
     parser_registry: Arc<ParserReg>,
     embedder: Arc<EmbedPort>,
     doc_store: Arc<DocStorePort>,
+    git_client: Arc<dyn GitClient>,
     chunking_service: ChunkingService,
     clone_root: PathBuf,
 }
@@ -279,6 +302,7 @@ where
         embedder: Arc<EmbedPort>,
         doc_store: Arc<DocStorePort>,
         clone_root: PathBuf,
+        git_client: Arc<dyn GitClient>,
     ) -> Self {
         Self {
             unit_of_work,
@@ -286,6 +310,7 @@ where
             parser_registry,
             embedder,
             doc_store,
+            git_client,
             chunking_service: ChunkingService::default(),
             clone_root,
         }
@@ -425,6 +450,17 @@ where
             })
             .collect();
 
+        // Stage 3.5: File-level staleness — blame each file once and record the
+        // latest author-time (mirrors the preset-driven path).
+        let last_updated_per_file = build_last_updated_per_file(
+            self.git_client.as_ref(),
+            &dest,
+            &library_identifier,
+            &docs_path,
+            &chunks_per_file,
+        )
+        .await;
+
         // Stage 4: Embed
         let documents = if input.no_embed {
             build_documents_without_embed(
@@ -432,6 +468,7 @@ where
                 &library_identifier,
                 &base_url,
                 &docs_path,
+                &last_updated_per_file,
             )?
         } else {
             build_documents_with_embed(
@@ -440,6 +477,7 @@ where
                 &base_url,
                 &docs_path,
                 self.embedder.as_ref(),
+                &last_updated_per_file,
             )
             .await?
         };
@@ -497,6 +535,102 @@ where
 // ─────────────────────────────────────────────────────────────────────────────
 // Shared helpers
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Resolve the FILE-level last-edit time for a single source file via git blame.
+///
+/// Returns the maximum `author_time` over ALL blame lines of the file, i.e. the
+/// file's latest edit time. This is the documented file-level staleness
+/// precision (RISK-010 fallback): per-chunk line-range blame is structurally
+/// impossible today because chunk line ranges index the normalized
+/// `plain_text`, not the original source (see
+/// [`polydocs_domain::ChunkingService`]'s `Chunker::chunk` doc comment).
+///
+/// PATH SEMANTICS: `git_client.blame` opens the repo at `repo_path` and resolves
+/// `file_path` REPO-ROOT-relative. The pipeline's `file_path` is
+/// `docs_path`-relative (e.g. `guide.md` when `docs_path = docs`), so the
+/// repo-root-relative path is reconstructed as `docs/guide.md`. Getting this
+/// wrong returns `NotFound` and silently degrades to `fallback`, masking the
+/// whole feature — hence it is asserted in tests.
+///
+/// SOFT-DEGRADE: on any `GitClientError` (the client already falls back from
+/// blame timeout to git-log internally) or an empty blame map, returns
+/// `fallback` (the indexing-time `Utc::now()`) with a warning and never aborts
+/// indexing.
+async fn file_last_updated(
+    git_client: &dyn GitClient,
+    repo_path: &Path,
+    library: &LibraryIdentifier,
+    docs_path: &DocsPath,
+    file_path: &DocsPath,
+    fallback: DateTime<Utc>,
+) -> DateTime<Utc> {
+    let repo_relative_raw = format!(
+        "{}/{}",
+        docs_path.as_str().trim_end_matches('/'),
+        file_path.as_str()
+    );
+    let repo_relative = match DocsPath::new(&repo_relative_raw) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!(
+                "warn: cannot build blame path '{repo_relative_raw}': {error}; \
+                 using index time for last_updated"
+            );
+            return fallback;
+        }
+    };
+
+    match git_client.blame(repo_path, library, &repo_relative).await {
+        Ok(entry) => entry
+            .blame_lines
+            .values()
+            .map(|line| line.author_time)
+            .max()
+            .unwrap_or_else(|| {
+                eprintln!(
+                    "warn: blame for '{}' returned no lines; using index time for last_updated",
+                    repo_relative.as_str()
+                );
+                fallback
+            }),
+        Err(error) => {
+            eprintln!(
+                "warn: blame failed for '{}': {error}; using index time for last_updated",
+                repo_relative.as_str()
+            );
+            fallback
+        }
+    }
+}
+
+/// Build the `file_path -> last_updated` map by blaming each chunked file once.
+///
+/// `repo_path` must be the clone destination (repo root), `docs_path` the
+/// docs sub-directory used to reconstruct repo-root-relative blame paths. The
+/// fallback for each file is the indexing time (`Utc::now()`). Computed BEFORE
+/// the documents are moved into the UoW transaction closure.
+async fn build_last_updated_per_file(
+    git_client: &dyn GitClient,
+    repo_path: &Path,
+    library: &LibraryIdentifier,
+    docs_path: &DocsPath,
+    chunks_per_file: &[(DocsPath, Vec<Chunk>)],
+) -> HashMap<DocsPath, DateTime<Utc>> {
+    let mut last_updated_per_file = HashMap::with_capacity(chunks_per_file.len());
+    for (file_path, _chunks) in chunks_per_file {
+        let last_updated = file_last_updated(
+            git_client,
+            repo_path,
+            library,
+            docs_path,
+            file_path,
+            Utc::now(),
+        )
+        .await;
+        last_updated_per_file.insert(file_path.clone(), last_updated);
+    }
+    last_updated_per_file
+}
 
 /// Derives a `LibraryIdentifier` from the preset's identifier field.
 fn build_library_identifier_from_preset(
@@ -686,16 +820,26 @@ fn collect_files_recursive(
 }
 
 /// Builds `Document` entities from pre-chunked files **without** embeddings.
+///
+/// `last_updated_per_file` maps each file path to its git-blame-derived
+/// file-level last-edit time. A file absent from the map (should not happen —
+/// `build_last_updated_per_file` keys it from the same `chunks_per_file`)
+/// falls back to the current time.
 fn build_documents_without_embed(
     chunks_per_file: &[(DocsPath, Vec<Chunk>)],
     library_identifier: &LibraryIdentifier,
     base_url: &BaseUrl,
     docs_path: &DocsPath,
+    last_updated_per_file: &HashMap<DocsPath, DateTime<Utc>>,
 ) -> Result<Vec<Document>, AddLibraryUseCaseError> {
     let mut documents = Vec::new();
     let mut sequential_identifier: i64 = 1;
 
     for (file_path, chunks) in chunks_per_file {
+        let last_updated = last_updated_per_file
+            .get(file_path)
+            .copied()
+            .unwrap_or_else(Utc::now);
         for chunk in chunks {
             let document_url = build_document_url(base_url, docs_path, file_path);
             let document = Document::new(
@@ -708,7 +852,7 @@ fn build_documents_without_embed(
                 document_url,
                 chunk.line_start,
                 chunk.line_end,
-                chrono::Utc::now(),
+                last_updated,
                 chunk.function_signatures.clone(),
                 None,
             );
@@ -728,6 +872,7 @@ async fn build_documents_with_embed(
     base_url: &BaseUrl,
     docs_path: &DocsPath,
     embedder: &dyn Embedder,
+    last_updated_per_file: &HashMap<DocsPath, DateTime<Utc>>,
 ) -> Result<Vec<Document>, AddLibraryUseCaseError> {
     // Collect all chunk contents for a single embed_batch call.
     let chunk_contents: Vec<&str> = chunks_per_file
@@ -762,6 +907,10 @@ async fn build_documents_with_embed(
     let mut embedding_index = 0;
 
     for (file_path, chunks) in chunks_per_file {
+        let last_updated = last_updated_per_file
+            .get(file_path)
+            .copied()
+            .unwrap_or_else(Utc::now);
         for chunk in chunks {
             let embedding = embeddings.get(embedding_index).cloned();
             embedding_index += 1;
@@ -777,7 +926,7 @@ async fn build_documents_with_embed(
                 document_url,
                 chunk.line_start,
                 chunk.line_end,
-                chrono::Utc::now(),
+                last_updated,
                 chunk.function_signatures.clone(),
                 embedding,
             );
@@ -818,13 +967,32 @@ fn build_document_url(base_url: &BaseUrl, docs_path: &DocsPath, file_path: &Docs
 
 #[cfg(test)]
 mod build_documents_with_embed_tests {
+    use std::collections::HashMap;
+
     use async_trait::async_trait;
+    use chrono::{DateTime, TimeZone, Utc};
     use polydocs_domain::{
         BaseUrl, Chunk, ChunkContent, DocsPath, Embedder, EmbedderError, Embedding,
         LibraryIdentifier, Title,
     };
 
-    use super::build_documents_with_embed;
+    use super::{build_documents_with_embed, build_documents_without_embed};
+
+    /// Fixed past timestamp used to assert that `last_updated` comes from the
+    /// blame-derived map, NOT from `Utc::now()` (the indexing time).
+    fn blame_time() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap()
+    }
+
+    /// Builds a `file_path -> blame_time()` map for every file in `fixtures`.
+    fn last_updated_map(
+        chunks_per_file: &[(DocsPath, Vec<Chunk>)],
+    ) -> HashMap<DocsPath, DateTime<Utc>> {
+        chunks_per_file
+            .iter()
+            .map(|(file_path, _)| (file_path.clone(), blame_time()))
+            .collect()
+    }
 
     /// Hand-rolled `Embedder` stub: no model, no download. Returns either a
     /// fixed 384-dim vector per input or a configured `EmbedderError`.
@@ -914,6 +1082,7 @@ mod build_documents_with_embed_tests {
         let embedder = StubEmbedder {
             outcome: StubOutcome::Succeed,
         };
+        let last_updated_per_file = last_updated_map(&chunks_per_file);
 
         let documents = build_documents_with_embed(
             &chunks_per_file,
@@ -921,6 +1090,7 @@ mod build_documents_with_embed_tests {
             &base_url,
             &docs_path,
             &embedder,
+            &last_updated_per_file,
         )
         .await
         .expect("happy path must succeed");
@@ -935,13 +1105,14 @@ mod build_documents_with_embed_tests {
     }
 
     #[tokio::test]
-    async fn degrades_to_none_when_embedder_unavailable() {
-        // Regression guard for the exit-64 fix: an Unavailable error must NOT
-        // escape as AddLibraryUseCaseError::Validation.
+    async fn last_updated_comes_from_blame_map_not_index_time() {
+        // Core Phase D contract: last_updated must be the git-blame-derived
+        // file-level author-time, NOT ~Utc::now() (the indexing time).
         let (chunks_per_file, library_identifier, base_url, docs_path) = fixtures();
         let embedder = StubEmbedder {
-            outcome: StubOutcome::Fail(EmbedderError::Unavailable),
+            outcome: StubOutcome::Succeed,
         };
+        let last_updated_per_file = last_updated_map(&chunks_per_file);
 
         let documents = build_documents_with_embed(
             &chunks_per_file,
@@ -949,6 +1120,84 @@ mod build_documents_with_embed_tests {
             &base_url,
             &docs_path,
             &embedder,
+            &last_updated_per_file,
+        )
+        .await
+        .expect("happy path must succeed");
+
+        assert_eq!(documents.len(), 2);
+        assert!(
+            documents
+                .iter()
+                .all(|document| document.last_updated == blame_time()),
+            "every Document.last_updated must equal the blame-derived timestamp, not Utc::now()"
+        );
+
+        // The no-embed builder must honor the same map.
+        let documents_no_embed = build_documents_without_embed(
+            &chunks_per_file,
+            &library_identifier,
+            &base_url,
+            &docs_path,
+            &last_updated_per_file,
+        )
+        .expect("no-embed build must succeed");
+        assert!(
+            documents_no_embed
+                .iter()
+                .all(|document| document.last_updated == blame_time()),
+            "no-embed Documents must also use the blame-derived timestamp"
+        );
+    }
+
+    #[tokio::test]
+    async fn last_updated_falls_back_to_index_time_when_file_absent_from_map() {
+        // When a file is missing from the blame map (degraded path), the builder
+        // must fall back to ~Utc::now() rather than panic.
+        let (chunks_per_file, library_identifier, base_url, docs_path) = fixtures();
+        let embedder = StubEmbedder {
+            outcome: StubOutcome::Succeed,
+        };
+        let empty_map: HashMap<DocsPath, DateTime<Utc>> = HashMap::new();
+        let before = Utc::now();
+
+        let documents = build_documents_with_embed(
+            &chunks_per_file,
+            &library_identifier,
+            &base_url,
+            &docs_path,
+            &embedder,
+            &empty_map,
+        )
+        .await
+        .expect("missing map entry must fall back, not panic");
+
+        let after = Utc::now();
+        assert!(
+            documents
+                .iter()
+                .all(|document| document.last_updated >= before && document.last_updated <= after),
+            "absent map entry must fall back to current time"
+        );
+    }
+
+    #[tokio::test]
+    async fn degrades_to_none_when_embedder_unavailable() {
+        // Regression guard for the exit-64 fix: an Unavailable error must NOT
+        // escape as AddLibraryUseCaseError::Validation.
+        let (chunks_per_file, library_identifier, base_url, docs_path) = fixtures();
+        let embedder = StubEmbedder {
+            outcome: StubOutcome::Fail(EmbedderError::Unavailable),
+        };
+        let last_updated_per_file = last_updated_map(&chunks_per_file);
+
+        let documents = build_documents_with_embed(
+            &chunks_per_file,
+            &library_identifier,
+            &base_url,
+            &docs_path,
+            &embedder,
+            &last_updated_per_file,
         )
         .await
         .expect("Unavailable must soft-degrade, not error");
@@ -969,6 +1218,7 @@ mod build_documents_with_embed_tests {
         let embedder = StubEmbedder {
             outcome: StubOutcome::Fail(EmbedderError::InferenceFailed("OOM".to_string())),
         };
+        let last_updated_per_file = last_updated_map(&chunks_per_file);
 
         let documents = build_documents_with_embed(
             &chunks_per_file,
@@ -976,6 +1226,7 @@ mod build_documents_with_embed_tests {
             &base_url,
             &docs_path,
             &embedder,
+            &last_updated_per_file,
         )
         .await
         .expect("InferenceFailed must soft-degrade, not error");
@@ -987,6 +1238,232 @@ mod build_documents_with_embed_tests {
                 .all(|document| document.embedding.is_none()),
             "every Document must have embedding=None when inference fails"
         );
+    }
+}
+
+#[cfg(test)]
+mod file_last_updated_tests {
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use chrono::{DateTime, TimeZone, Utc};
+    use polydocs_domain::{
+        BlameEntry, BlameLineInfo, CommitSha, DocsPath, GitClient, GitClientError,
+        LibraryIdentifier,
+    };
+
+    use super::file_last_updated;
+
+    fn at(year: i32, month: u32, day: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(year, month, day, 0, 0, 0).unwrap()
+    }
+
+    /// Faked `GitClient` (no git2, no network). Returns a `BlameEntry` whose
+    /// lines carry the configured author-times, records the blame path it was
+    /// called with, or returns a configured error to exercise the fallback.
+    struct FakeGitClient {
+        /// repo-relative path -> (line_number, author_time) entries.
+        blame_lines: HashMap<String, Vec<(u32, DateTime<Utc>)>>,
+        /// When set, every `blame` call returns this error instead.
+        failure: Option<GitClientError>,
+        /// Records the path string handed to the most recent `blame` call.
+        last_blame_path: Mutex<Option<String>>,
+    }
+
+    impl FakeGitClient {
+        fn with_lines(path: &str, lines: Vec<(u32, DateTime<Utc>)>) -> Self {
+            let mut blame_lines = HashMap::new();
+            blame_lines.insert(path.to_string(), lines);
+            Self {
+                blame_lines,
+                failure: None,
+                last_blame_path: Mutex::new(None),
+            }
+        }
+
+        fn failing(error: GitClientError) -> Self {
+            Self {
+                blame_lines: HashMap::new(),
+                failure: Some(error),
+                last_blame_path: Mutex::new(None),
+            }
+        }
+    }
+
+    fn clone_error(error: &GitClientError) -> GitClientError {
+        match error {
+            GitClientError::Operation(reason) => GitClientError::Operation(reason.clone()),
+            GitClientError::AuthenticationFailed => GitClientError::AuthenticationFailed,
+            GitClientError::NotFound => GitClientError::NotFound,
+            GitClientError::Timeout { seconds } => GitClientError::Timeout { seconds: *seconds },
+        }
+    }
+
+    #[async_trait]
+    impl GitClient for FakeGitClient {
+        async fn blame(
+            &self,
+            _repo_path: &Path,
+            library: &LibraryIdentifier,
+            file_path: &DocsPath,
+        ) -> Result<BlameEntry, GitClientError> {
+            *self.last_blame_path.lock().unwrap() = Some(file_path.as_str().to_string());
+            if let Some(error) = &self.failure {
+                return Err(clone_error(error));
+            }
+            let sha = CommitSha::new("abcdef0").unwrap();
+            let lines = self
+                .blame_lines
+                .get(file_path.as_str())
+                .cloned()
+                .unwrap_or_default();
+            let blame_lines = lines
+                .into_iter()
+                .map(|(number, author_time)| (number, BlameLineInfo::new(sha.clone(), author_time)))
+                .collect();
+            Ok(BlameEntry::new(
+                library.clone(),
+                file_path.clone(),
+                sha,
+                blame_lines,
+                Utc::now(),
+            ))
+        }
+
+        async fn log_commits_behind(
+            &self,
+            _repo_path: &Path,
+            _from_sha: &CommitSha,
+            _to_sha: &CommitSha,
+            _docs_path: &DocsPath,
+        ) -> Result<u64, GitClientError> {
+            Ok(0)
+        }
+    }
+
+    #[tokio::test]
+    async fn returns_max_author_time_over_all_lines() {
+        let library = LibraryIdentifier::new("tokio").unwrap();
+        let docs_path = DocsPath::new("docs").unwrap();
+        let file_path = DocsPath::new("guide.md").unwrap();
+        let (t1, t2, t3) = (at(2023, 1, 1), at(2023, 6, 1), at(2024, 1, 1));
+        let client = FakeGitClient::with_lines(
+            "docs/guide.md",
+            vec![(1, t1), (2, t3), (3, t2)], // unordered on purpose
+        );
+
+        let result = file_last_updated(
+            &client,
+            Path::new("/repo"),
+            &library,
+            &docs_path,
+            &file_path,
+            at(2099, 1, 1),
+        )
+        .await;
+
+        assert_eq!(
+            result, t3,
+            "must pick the MAX author-time, not the last line"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_blame_lines_falls_back() {
+        let library = LibraryIdentifier::new("tokio").unwrap();
+        let docs_path = DocsPath::new("docs").unwrap();
+        let file_path = DocsPath::new("guide.md").unwrap();
+        let fallback = at(2099, 1, 1);
+        let client = FakeGitClient::with_lines("docs/guide.md", vec![]);
+
+        let result = file_last_updated(
+            &client,
+            Path::new("/repo"),
+            &library,
+            &docs_path,
+            &file_path,
+            fallback,
+        )
+        .await;
+
+        assert_eq!(result, fallback, "empty blame map must use the fallback");
+    }
+
+    #[tokio::test]
+    async fn blame_error_soft_degrades_to_fallback() {
+        let library = LibraryIdentifier::new("tokio").unwrap();
+        let docs_path = DocsPath::new("docs").unwrap();
+        let file_path = DocsPath::new("guide.md").unwrap();
+        let fallback = at(2099, 1, 1);
+        let client = FakeGitClient::failing(GitClientError::NotFound);
+
+        let result = file_last_updated(
+            &client,
+            Path::new("/repo"),
+            &library,
+            &docs_path,
+            &file_path,
+            fallback,
+        )
+        .await;
+
+        assert_eq!(
+            result, fallback,
+            "a GitClientError must soft-degrade to the fallback, not panic"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconstructs_repo_root_relative_blame_path() {
+        // Guards the highest risk: blame needs a repo-root-relative path
+        // (`docs/guide.md`), but the pipeline file_path is docs_path-relative
+        // (`guide.md`). A wrong reconstruction returns NotFound and silently
+        // masks the whole feature.
+        let library = LibraryIdentifier::new("tokio").unwrap();
+        let docs_path = DocsPath::new("docs").unwrap();
+        let file_path = DocsPath::new("guide.md").unwrap();
+        let client = FakeGitClient::with_lines("docs/guide.md", vec![(1, at(2024, 1, 1))]);
+
+        let _ = file_last_updated(
+            &client,
+            Path::new("/repo"),
+            &library,
+            &docs_path,
+            &file_path,
+            at(2099, 1, 1),
+        )
+        .await;
+
+        let recorded = client.last_blame_path.lock().unwrap().clone();
+        assert_eq!(
+            recorded.as_deref(),
+            Some("docs/guide.md"),
+            "blame must be called with the repo-root-relative path docs/guide.md"
+        );
+    }
+
+    #[tokio::test]
+    async fn trailing_slash_docs_path_is_normalized() {
+        // A docs_path with a trailing slash must not produce `docs//guide.md`.
+        let library = LibraryIdentifier::new("tokio").unwrap();
+        let docs_path = DocsPath::new("docs/").unwrap();
+        let file_path = DocsPath::new("guide.md").unwrap();
+        let client = FakeGitClient::with_lines("docs/guide.md", vec![(1, at(2024, 1, 1))]);
+
+        let _ = file_last_updated(
+            &client,
+            Path::new("/repo"),
+            &library,
+            &docs_path,
+            &file_path,
+            at(2099, 1, 1),
+        )
+        .await;
+
+        let recorded = client.last_blame_path.lock().unwrap().clone();
+        assert_eq!(recorded.as_deref(), Some("docs/guide.md"));
     }
 }
 

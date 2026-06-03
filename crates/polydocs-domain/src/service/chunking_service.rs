@@ -56,6 +56,10 @@ impl ChunkingService {
 }
 
 impl Chunker for ChunkingService {
+    // Per-chunk `line_start`/`line_end` index the normalized `plain_text`
+    // (`base_line = 1`), not original source lines (RST emits 0), so
+    // `Document.last_updated` is file-granular — see `add_library::file_last_updated`
+    // (per-chunk line-range blame, REQ-008/REQ-013, is a v1 follow-up).
     fn chunk(
         &self,
         document: &ParsedDocument,

@@ -34,8 +34,9 @@ use std::{
     sync::Arc,
 };
 
+use chrono::{DateTime, Utc};
 use git2::{IndexAddOption, Repository, Signature};
-use polydocs_domain::Embedder;
+use polydocs_domain::{DocStore, Embedder, GitClient, LibraryIdentifier};
 use polydocs_infrastructure::git::Git2Cloner;
 use polydocs_presentation::composition::Infrastructure;
 use polydocs_presentation::mcp::server::McpBackend;
@@ -45,9 +46,18 @@ use serde_json::json;
 
 const FAKE_PUBLIC_URL: &str = "https://example.invalid/polydocs-offline-fixture.git";
 
-/// Build a local bare git repo with `docs/guide.md` and return its on-disk path.
-/// Cloned via `with_url_rewrite`, so no network is ever touched.
-fn build_local_repo(root: &Path) -> PathBuf {
+/// Build a local bare git repo with `docs/guide.md` and return its on-disk path
+/// plus the author-time of the commit that introduced `docs/guide.md`. Cloned
+/// via `with_url_rewrite`, so no network is ever touched.
+///
+/// The returned author-time is the EXACT value the real `Git2GitClient::blame`
+/// will fold into `Document.last_updated`: git stores author-time at
+/// seconds precision, so this mirrors `DateTime::<Utc>::from_timestamp(secs, 0)`
+/// (see `git_time_to_utc` in the git client). The end-to-end staleness
+/// assertion compares the persisted `last_updated` against this value to prove
+/// blame actually drove the timestamp (and did not silently degrade to
+/// `Utc::now()` on a path-reconstruction mismatch — the design's highest risk).
+fn build_local_repo(root: &Path) -> (PathBuf, DateTime<Utc>) {
     let work_path = root.join("work");
     let remote_path = root.join("remote.git");
     fs::create_dir_all(&work_path).expect("work dir");
@@ -58,7 +68,7 @@ fn build_local_repo(root: &Path) -> PathBuf {
         "docs/guide.md",
         "# Guide\n\nOffline indexing keyword: runtime.\n",
     );
-    commit_all(&repo, "initial docs");
+    let author_time = commit_all(&repo, "initial docs");
 
     Repository::init_bare(&remote_path).expect("init bare remote");
     let mut remote = repo
@@ -68,7 +78,7 @@ fn build_local_repo(root: &Path) -> PathBuf {
         .push(&["+refs/heads/main:refs/heads/main"], None)
         .expect("push main");
 
-    remote_path
+    (remote_path, author_time)
 }
 
 fn write_file(root: &Path, relative: &str, content: &str) {
@@ -77,7 +87,15 @@ fn write_file(root: &Path, relative: &str, content: &str) {
     fs::write(path, content).expect("write file");
 }
 
-fn commit_all(repo: &Repository, message: &str) {
+/// Author-time pinned far in the past (2021-06-15T12:00:00Z). A FIXED past
+/// instant — not `Signature::now()` — so the end-to-end staleness assertion can
+/// distinguish a real blame-derived `last_updated` from an `Utc::now()`
+/// soft-degrade fallback. If path reconstruction silently broke, blame would
+/// return NotFound and `last_updated` would land within seconds of "now",
+/// failing the `< now - 1 year` guard.
+const FIXTURE_AUTHOR_EPOCH_SECONDS: i64 = 1_623_758_400;
+
+fn commit_all(repo: &Repository, message: &str) -> DateTime<Utc> {
     let mut index = repo.index().expect("index");
     index
         .add_all(["*"], IndexAddOption::DEFAULT, None)
@@ -85,7 +103,9 @@ fn commit_all(repo: &Repository, message: &str) {
     index.write().expect("write index");
     let tree_id = index.write_tree().expect("write tree");
     let tree = repo.find_tree(tree_id).expect("tree");
-    let signature = Signature::now("Polydocs Test", "polydocs@example.com").expect("signature");
+    let git_time = git2::Time::new(FIXTURE_AUTHOR_EPOCH_SECONDS, 0);
+    let signature =
+        Signature::new("Polydocs Test", "polydocs@example.com", &git_time).expect("signature");
     repo.commit(
         Some("refs/heads/main"),
         &signature,
@@ -96,6 +116,10 @@ fn commit_all(repo: &Repository, message: &str) {
     )
     .expect("commit");
     repo.set_head("refs/heads/main").expect("set head");
+
+    // Mirror `git_time_to_utc`: seconds precision, zero nanos. This is the exact
+    // value blame folds into `Document.last_updated`.
+    DateTime::<Utc>::from_timestamp(FIXTURE_AUTHOR_EPOCH_SECONDS, 0).expect("fixture author-time")
 }
 
 /// Count rows in `documents_vec` via the shared `Infrastructure` connection.
@@ -138,7 +162,7 @@ async fn offline_composition_falls_back_to_null_and_indexes_without_vectors() {
     let repo_dir = tempfile::tempdir().expect("repo tempdir");
     let clone_dir = tempfile::tempdir().expect("clone tempdir");
 
-    let remote_path = build_local_repo(repo_dir.path());
+    let (remote_path, author_time) = build_local_repo(repo_dir.path());
 
     let infra = Infrastructure::build(Some(&db_dir.path().join("polydocs.db")))
         .expect("build infrastructure");
@@ -184,6 +208,7 @@ async fn offline_composition_falls_back_to_null_and_indexes_without_vectors() {
         Arc::new(infra.ensure_embedder().await),
         Arc::clone(&infra.doc_store),
         clone_dir.path().to_path_buf(),
+        Arc::clone(&infra.git_client) as Arc<dyn GitClient>,
     );
 
     let input = AddLibraryInput {
@@ -216,6 +241,31 @@ async fn offline_composition_falls_back_to_null_and_indexes_without_vectors() {
         documents_vec_count(&infra).await,
         0,
         "offline add must leave documents_vec EMPTY (every Document has embedding=None)"
+    );
+
+    // ── Phase D staleness: the indexed document's last_updated must equal the
+    // fixture's pinned git author-time (2021-06-15), proving git blame actually
+    // drove last_updated end-to-end and did NOT silently degrade to Utc::now()
+    // on a path-reconstruction mismatch (the design's highest risk).
+    let library = LibraryIdentifier::new("offline-lib").expect("library identifier");
+    let hits = infra
+        .doc_store
+        .fts5_search("runtime", Some(&library), 1)
+        .await
+        .expect("fts5 search");
+    let identifiers: Vec<_> = hits.iter().map(|(identifier, _)| *identifier).collect();
+    let documents = infra
+        .doc_store
+        .fetch_documents(&identifiers)
+        .await
+        .expect("fetch documents");
+    assert!(
+        !documents.is_empty(),
+        "indexed document must be retrievable"
+    );
+    assert_eq!(
+        documents[0].last_updated, author_time,
+        "last_updated must be the git-blame author-time, not Utc::now()"
     );
 
     // ── RealMcpBackend wiring: build the production MCP backend over the real

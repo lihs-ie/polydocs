@@ -125,10 +125,14 @@ impl GitClient for Git2GitClient {
             Err(error) => return Err(error),
         };
 
-        self.doc_store
-            .upsert_blame_entry(&entry)
-            .await
-            .map_err(doc_store_error)?;
+        if let Err(error) = self.doc_store.upsert_blame_entry(&entry).await {
+            eprintln!(
+                "warn: blame cache write failed for '{}/{}': {}; blame value still applied",
+                entry.library.as_str(),
+                entry.file_path.as_str(),
+                error,
+            );
+        }
         self.cache.lock().await.put(cache_key, entry.clone());
         Ok(entry)
     }
