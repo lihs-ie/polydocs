@@ -483,16 +483,29 @@ fn collect_diff_paths(
     diff.find_similar(Some(&mut find_options))
         .map_err(|err| map_git_error(err, context, GIT_TIMEOUT_SECONDS))?;
 
+    // git2 delta paths are repo-root-relative ("docs/guide.md"). Callers expect
+    // docs-dir-relative paths ("guide.md") to match the full-rebuild branch in
+    // `sync_library::get_changed_paths` and how `documents.path` is keyed; strip
+    // the docs_path prefix here. (Without this, `partition_changed_paths` joins a
+    // doubled prefix "<docs_dir>/docs/guide.md", classifies every changed file as
+    // deleted, and re-indexes nothing.)
+    let docs_prefix = normalize_docs_path(docs_path);
+    let strip_prefix = if docs_prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{docs_prefix}/")
+    };
+
     for delta in diff.deltas() {
         ensure_not_timed_out(deadline, GIT_TIMEOUT_SECONDS)?;
         match delta.status() {
-            Delta::Deleted => insert_diff_path(changed, delta.old_file().path())?,
+            Delta::Deleted => insert_diff_path(changed, delta.old_file().path(), &strip_prefix)?,
             Delta::Renamed => {
-                insert_diff_path(changed, delta.old_file().path())?;
-                insert_diff_path(changed, delta.new_file().path())?;
+                insert_diff_path(changed, delta.old_file().path(), &strip_prefix)?;
+                insert_diff_path(changed, delta.new_file().path(), &strip_prefix)?;
             }
             Delta::Added | Delta::Modified | Delta::Copied | Delta::Typechange => {
-                insert_diff_path(changed, delta.new_file().path())?;
+                insert_diff_path(changed, delta.new_file().path(), &strip_prefix)?;
             }
             Delta::Unmodified
             | Delta::Ignored
@@ -663,10 +676,21 @@ fn find_commit<'repo>(
 fn insert_diff_path(
     changed: &mut BTreeSet<String>,
     path: Option<&Path>,
+    strip_prefix: &str,
 ) -> Result<(), ClonerError> {
     if let Some(path) = path {
         let repo_path = path.to_string_lossy().replace('\\', "/");
-        changed.insert(repo_path);
+        // Strip the docs_path prefix so the returned path is docs-dir-relative.
+        // An empty `strip_prefix` (docs_path is the repo root) leaves the path
+        // untouched, since repo-relative already equals docs-relative there.
+        let relative = if strip_prefix.is_empty() {
+            repo_path.as_str()
+        } else {
+            repo_path.strip_prefix(strip_prefix).unwrap_or(&repo_path)
+        };
+        if !relative.is_empty() {
+            changed.insert(relative.to_string());
+        }
     }
     Ok(())
 }

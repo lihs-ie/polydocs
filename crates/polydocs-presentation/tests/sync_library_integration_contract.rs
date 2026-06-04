@@ -119,6 +119,25 @@ async fn doc_count(infra: &Infrastructure, library: &str) -> i64 {
         .expect("count documents")
 }
 
+async fn path_content_contains(
+    infra: &Infrastructure,
+    library: &str,
+    path: &str,
+    needle: &str,
+) -> bool {
+    let connection = infra.connection.lock().await;
+    let like = format!("%{needle}%");
+    connection
+        .query_row(
+            "SELECT count(*) FROM documents \
+             WHERE library = ?1 AND path = ?2 AND content LIKE ?3",
+            params![library, path, like],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("count matching content")
+        > 0
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // T2: sync force mode re-indexes a changed file
 // ─────────────────────────────────────────────────────────────────────────────
@@ -462,6 +481,156 @@ async fn sync_shrink_leaves_no_stale_chunks() {
         chunks_after_sync, 1,
         "after shrink sync, only 1 chunk must remain (BUG3 delete-before-write); \
          chunks_after_add={chunks_after_add}, chunks_after_sync={chunks_after_sync}"
+    );
+
+    unsafe {
+        std::env::remove_var("XDG_DATA_HOME");
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// T5: INCREMENTAL (force = false) sync re-indexes a changed file
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// T5: With `force = false` and a `last_synced_sha` already recorded, sync takes
+/// the diff path (`Cloner::diff_paths(old_sha, new_sha)`) instead of the
+/// full-rebuild path. The changed file must be re-indexed with its NEW content,
+/// NOT misclassified as deleted.
+///
+/// Regression guard for the path-namespace bug: `diff_paths` returns git's
+/// repo-root-relative delta paths ("docs/guide.md"). `partition_changed_paths`
+/// joins `docs_dir` ("<clone>/docs") with each path, so a repo-relative path
+/// yields the nonexistent "<clone>/docs/docs/guide.md" → every changed file is
+/// classified as deleted, `added_chunk_count` is 0, and stale content survives.
+/// The fix strips the docs_path prefix in `diff_paths` so callers receive
+/// docs-dir-relative paths ("guide.md"), matching the full-rebuild branch.
+///
+/// This is the only test that exercises diff-mode end-to-end; the T2/T3/T4
+/// tests all use `force = true`, which bypasses `diff_paths` entirely.
+#[tokio::test]
+async fn sync_incremental_reindexes_changed_file_with_new_content() {
+    let env_dir = tempfile::tempdir().expect("env tempdir");
+    unsafe {
+        std::env::set_var("XDG_DATA_HOME", env_dir.path());
+        std::env::set_var("POLYDOCS_OFFLINE", "1");
+    }
+
+    let repo_dir = tempfile::tempdir().expect("repo tempdir");
+    let db_dir = tempfile::tempdir().expect("db tempdir");
+    let clone_dir = tempfile::tempdir().expect("clone tempdir");
+
+    let (remote_path, work_path) = init_repo(
+        repo_dir.path(),
+        &[("docs/guide.md", "# Guide\n\nOriginal alpha content.\n")],
+    );
+    let remote_str = remote_path.to_str().expect("remote path").to_string();
+
+    let infra = Infrastructure::build(Some(&db_dir.path().join("polydocs.db")))
+        .expect("build infrastructure");
+    let embedder = Arc::new(infra.ensure_embedder().await);
+
+    // Initial add — records last_synced_sha = sha1 and indexes the original file.
+    AddLibraryManualUseCase::new(
+        Arc::clone(&infra.unit_of_work),
+        Arc::new(Git2Cloner::new(None).with_url_rewrite(FAKE_URL, &remote_str)),
+        Arc::clone(&infra.parser_registry),
+        Arc::clone(&embedder),
+        Arc::clone(&infra.doc_store),
+        clone_dir.path().to_path_buf(),
+        Arc::clone(&infra.git_client) as Arc<dyn GitClient>,
+    )
+    .execute(
+        AddLibraryInput {
+            library_identifier: Some("sync-t5".to_string()),
+            preset_name: None,
+            url: Some(FAKE_URL.to_string()),
+            branch: Some("main".to_string()),
+            docs_path: Some("docs".to_string()),
+            base_url: None,
+            version: Some("sync-t5".to_string()),
+            extensions: Some(vec!["md".to_string()]),
+            no_embed: false,
+        },
+        &*infra.preset_registry,
+        true,
+        false,
+    )
+    .await
+    .expect("add must succeed");
+
+    assert!(
+        path_content_contains(&infra, "sync-t5", "guide.md", "alpha").await,
+        "add must index the original 'alpha' content"
+    );
+
+    // Second commit: modify guide.md (a Modified delta, not Added/Deleted), push,
+    // and mirror the change into the local checkout sync reads.
+    {
+        let repo = Repository::open(&work_path).expect("open work repo");
+        write_file(
+            &work_path,
+            "docs/guide.md",
+            "# Guide\n\nUpdated bravo content.\n",
+        );
+        commit_all(&repo, "update guide.md");
+        let mut remote = repo.find_remote("origin").expect("remote");
+        remote
+            .push(&["+refs/heads/main:refs/heads/main"], None)
+            .expect("push");
+    }
+    let checkout_guide = clone_dir
+        .path()
+        .join("sync-t5")
+        .join("docs")
+        .join("guide.md");
+    if checkout_guide.parent().is_some_and(Path::exists) {
+        fs::write(&checkout_guide, "# Guide\n\nUpdated bravo content.\n")
+            .expect("update checkout guide.md");
+    }
+
+    unsafe {
+        std::env::remove_var("POLYDOCS_OFFLINE");
+    }
+
+    // Incremental sync: force = false drives the diff_paths code path.
+    let output = SyncLibraryUseCase::new(
+        Arc::clone(&infra.unit_of_work),
+        Arc::new(Git2Cloner::new(None).with_url_rewrite(FAKE_URL, &remote_str)),
+        Arc::clone(&infra.parser_registry),
+        Arc::clone(&embedder),
+        Arc::clone(&infra.doc_store),
+        clone_dir.path().to_path_buf(),
+        Arc::clone(&infra.git_client) as Arc<dyn GitClient>,
+    )
+    .execute(SyncLibraryInput {
+        library_name: Some("sync-t5".to_string()),
+        force: false,
+        no_embed: false,
+    })
+    .await
+    .expect("incremental sync must succeed");
+
+    let result = &output.synced_libraries[0];
+    assert!(
+        result.added_chunk_count >= 1,
+        "incremental sync must re-index the modified file (path-namespace fix); \
+         got added_chunk_count={}, removed_file_count={}",
+        result.added_chunk_count,
+        result.removed_file_count
+    );
+    assert_eq!(
+        result.removed_file_count, 0,
+        "the modified file must NOT be classified as deleted; \
+         got removed_file_count={}",
+        result.removed_file_count
+    );
+    assert!(
+        path_content_contains(&infra, "sync-t5", "guide.md", "bravo").await,
+        "the new 'bravo' content must be indexed after incremental sync"
+    );
+    assert!(
+        !path_content_contains(&infra, "sync-t5", "guide.md", "alpha").await,
+        "the stale 'alpha' content must be gone after incremental sync"
     );
 
     unsafe {

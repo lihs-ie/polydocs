@@ -88,9 +88,11 @@ async fn cloner_fetches_head_clones_sparse_checkout_and_diffs_docs_paths() {
         .diff_paths(&dest, &fixture.first, &fixture.second, &docs_path)
         .await
         .expect("diff paths");
+    // diff_paths returns docs-dir-relative paths ("guide.md"), NOT repo-relative
+    // ("docs/guide.md"), matching the full-rebuild branch and `documents.path`.
     assert_eq!(
         changed_paths,
-        vec![DocsPath::new("docs/guide.md").expect("changed path")]
+        vec![DocsPath::new("guide.md").expect("changed path")]
     );
 }
 
@@ -113,7 +115,7 @@ async fn cloner_diff_paths_reports_paths_changed_between_commits_even_when_final
 
     assert_eq!(
         changed_paths,
-        vec![DocsPath::new("docs/guide.md").expect("changed path")]
+        vec![DocsPath::new("guide.md").expect("changed path")]
     );
 }
 
