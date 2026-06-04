@@ -98,6 +98,14 @@ impl DocStore for FakeDocStore {
         Ok(Vec::new())
     }
 
+    async fn nearest_library(
+        &self,
+        _name: &str,
+        _n: usize,
+    ) -> Result<Vec<LibraryIdentifier>, DocStoreError> {
+        Ok(Vec::new())
+    }
+
     async fn delete_library(&self, _identifier: &LibraryIdentifier) -> Result<(), DocStoreError> {
         Ok(())
     }

@@ -85,12 +85,26 @@ where
         // Convert search mode DTO → domain type.
         let mode: SearchMode = input.mode.unwrap_or(SearchModeDto::Hybrid).into();
 
-        // Resolve optional library filter.
+        // Resolve optional library filter. A filter that does not name an
+        // indexed library is rejected with a "did you mean" suggestion list
+        // (Jaro-Winkler nearest matches) instead of silently returning nothing.
         let library_identifier: Option<LibraryIdentifier> = if let Some(ref name) = input.library {
-            match LibraryIdentifier::new(name) {
-                Ok(identifier) => Some(identifier),
-                Err(_) => return Err(SearchUseCaseError::LibraryNotFound { name: name.clone() }),
+            let identifier = match LibraryIdentifier::new(name) {
+                Ok(identifier) => identifier,
+                // An invalid identifier cannot match any indexed library; treat
+                // it the same as "not found" and offer fuzzy suggestions.
+                Err(_) => return Err(self.library_not_found(name).await),
+            };
+            let exists = self
+                .doc_store
+                .get_library(&identifier)
+                .await
+                .map_err(SearchUseCaseError::Store)?
+                .is_some();
+            if !exists {
+                return Err(self.library_not_found(name).await);
             }
+            Some(identifier)
         } else {
             None
         };
@@ -174,6 +188,28 @@ where
                 .map_err(SearchUseCaseError::Search),
 
             Err(other) => Err(SearchUseCaseError::Search(other)),
+        }
+    }
+
+    /// Builds a `LibraryNotFound` error for `name`, populating up to three
+    /// "did you mean" suggestions from the indexed library set via
+    /// `DocStore::nearest_library`. A store failure while computing suggestions
+    /// is non-fatal: the error is still returned, just without suggestions.
+    async fn library_not_found(&self, name: &str) -> SearchUseCaseError {
+        let suggestions = self
+            .doc_store
+            .nearest_library(name, 3)
+            .await
+            .map(|identifiers| {
+                identifiers
+                    .into_iter()
+                    .map(|identifier| identifier.as_str().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        SearchUseCaseError::LibraryNotFound {
+            name: name.to_string(),
+            suggestions,
         }
     }
 }
@@ -337,13 +373,24 @@ mod integration_tests {
 
     use chrono::Utc;
     use polydocs_domain::{
-        ChunkContent, DocsPath, Document, DocumentIdentifier, Embedding, FunctionSignature,
-        LibraryIdentifier, Title, Url,
+        BaseUrl, ChunkContent, DocsPath, Document, DocumentIdentifier, Embedding,
+        FunctionSignature, Library, LibraryIdentifier, LibraryName, Title, Url,
         port::{DocStoreError, EmbedderError, MockDocStore, MockEmbedder, MockVectorStore},
     };
 
     use super::*;
     use crate::dto::{SearchInput, SearchModeDto};
+
+    fn make_library(name: &str) -> Library {
+        Library::new(
+            LibraryIdentifier::new(name).unwrap(),
+            LibraryName::new(name).unwrap(),
+            BaseUrl::new("https://github.com/example/repo").unwrap(),
+            "main".to_string(),
+            DocsPath::new("docs").unwrap(),
+            BaseUrl::new("https://example.com/docs").unwrap(),
+        )
+    }
 
     fn make_document(identifier: DocumentIdentifier, library: &str) -> Document {
         Document::new(
@@ -381,6 +428,10 @@ mod integration_tests {
         let embedding = Embedding::new(vec![0.1; 384]).unwrap();
 
         let mut doc_store = MockDocStore::new();
+        // The "tokio" library filter is resolved against the index first.
+        doc_store
+            .expect_get_library()
+            .returning(|_| Ok(Some(make_library("tokio"))));
         doc_store
             .expect_fts5_search()
             .returning(move |_, _, _| Ok(vec![(doc_id, 0.9)]));
@@ -624,5 +675,41 @@ mod integration_tests {
             item.content.contains("verify against upstream"),
             "expected upstream warning text"
         );
+    }
+
+    #[tokio::test]
+    async fn unindexed_library_filter_returns_not_found_with_suggestions() {
+        // Searching with --library naming an unindexed library must error with
+        // a "did you mean" suggestion list sourced from nearest_library, not
+        // silently return zero results.
+        let mut doc_store = MockDocStore::new();
+        doc_store.expect_get_library().returning(|_| Ok(None));
+        doc_store
+            .expect_nearest_library()
+            .withf(|name, n| name == "nextjss" && *n == 3)
+            .returning(|_, _| Ok(vec![LibraryIdentifier::new("nextjs").unwrap()]));
+
+        let vector_store = MockVectorStore::new();
+        let embedder = MockEmbedder::new();
+
+        let use_case = make_use_case(doc_store, vector_store, embedder);
+        let input = SearchInput {
+            query: "routing".to_string(),
+            library: Some("nextjss".to_string()),
+            limit: None,
+            mode: Some(SearchModeDto::Hybrid),
+        };
+
+        match use_case.execute(input).await {
+            Err(SearchUseCaseError::LibraryNotFound { name, suggestions }) => {
+                assert_eq!(name, "nextjss");
+                assert_eq!(
+                    suggestions,
+                    vec!["nextjs".to_string()],
+                    "LibraryNotFound must carry the nearest suggestion"
+                );
+            }
+            other => panic!("expected LibraryNotFound with suggestions, got: {other:?}"),
+        }
     }
 }

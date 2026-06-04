@@ -5,20 +5,9 @@ use crate::{
     LibraryIdentifier,
 };
 
-/// Aggregated metrics summary returned by `DocStore::get_metrics_summary`.
-///
-/// Covers the most recent `window_hours` hours of `metrics_events` records.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MetricsSummary {
-    /// Total number of search events in the window.
-    pub search_count: u64,
-    /// Mean latency across all search events (ms). `0.0` when `search_count == 0`.
-    pub avg_latency_ms: f64,
-    /// 95th-percentile latency across all search events (ms). `0.0` when `search_count == 0`.
-    pub p95_latency_ms: f64,
-    /// Total number of events with `status = 'error'` (any `event_type`) in the window.
-    pub index_error_count: u64,
-}
+mod metrics_summary;
+
+pub use metrics_summary::MetricsSummary;
 
 #[cfg_attr(feature = "mock", mockall::automock)]
 #[async_trait]
@@ -100,6 +89,20 @@ pub trait DocStore: Send + Sync {
     async fn upsert_library(&self, library: &Library) -> Result<(), DocStoreError>;
 
     async fn list_libraries(&self) -> Result<Vec<Library>, DocStoreError>;
+
+    /// Returns up to `n` indexed library identifiers whose names are the
+    /// closest fuzzy matches for `name`, ordered best-match first.
+    ///
+    /// Used to power "did you mean: X, Y, Z?" suggestions when a search by an
+    /// exact library identifier finds nothing. The similarity metric and
+    /// threshold live in the implementation (infrastructure layer); the domain
+    /// only owns the contract. Returns an empty `Vec` when nothing is similar
+    /// enough to suggest (not an error).
+    async fn nearest_library(
+        &self,
+        name: &str,
+        n: usize,
+    ) -> Result<Vec<LibraryIdentifier>, DocStoreError>;
 
     async fn delete_library(&self, identifier: &LibraryIdentifier) -> Result<(), DocStoreError>;
 

@@ -1,0 +1,18 @@
+identifier: spring-boot
+name: Spring Boot
+repo: https://github.com/spring-projects/spring-boot
+branch: main
+docs_path: documentation/spring-boot-docs/src/docs/antora/modules
+base_url: https://docs.spring.io/spring-boot
+extensions:
+  - adoc
+description: Java/Kotlin framework for building stand-alone, production-grade Spring applications with auto-configuration and embedded servers.
+keywords:
+  - spring-boot
+  - java
+  - kotlin
+  - spring
+  - jvm
+  - microservices
+  - web-framework
+  - backend

@@ -1,0 +1,18 @@
+identifier: vue
+name: Vue
+repo: https://github.com/vuejs/docs
+branch: main
+docs_path: src
+base_url: https://vuejs.org
+extensions:
+  - md
+description: Vue 3 — the progressive JavaScript framework for building user interfaces and single-page applications.
+keywords:
+  - vue
+  - javascript
+  - typescript
+  - frontend
+  - framework
+  - reactivity
+  - spa
+  - vitepress

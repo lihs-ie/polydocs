@@ -1,0 +1,20 @@
+identifier: servant
+name: Servant
+repo: https://github.com/haskell-servant/servant
+branch: master
+docs_path: doc
+base_url: https://docs.servant.dev/
+extensions:
+  - rst
+  - md
+  - lhs
+description: 'Servant: a Haskell type-level DSL for describing, serving, querying, mocking, and documenting type-safe web APIs.'
+keywords:
+  - haskell
+  - web-api
+  - type-level
+  - rest
+  - server
+  - client
+  - type-safe
+  - dsl

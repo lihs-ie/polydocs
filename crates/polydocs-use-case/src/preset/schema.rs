@@ -31,6 +31,14 @@ pub struct PresetSchema {
     /// Defaults to `["md", "mdx"]` when omitted.
     #[serde(default = "default_extensions")]
     pub extensions: Vec<String>,
+
+    /// One-line human-readable summary of the library, used for discovery.
+    #[serde(default)]
+    pub description: Option<String>,
+
+    /// Free-form search keywords aiding preset discovery.
+    #[serde(default)]
+    pub keywords: Vec<String>,
 }
 
 fn default_extensions() -> Vec<String> {

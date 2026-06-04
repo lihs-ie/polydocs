@@ -1,0 +1,18 @@
+identifier: vitest
+name: Vitest
+repo: https://github.com/vitest-dev/vitest
+branch: main
+docs_path: docs
+base_url: https://vitest.dev
+extensions:
+  - md
+description: Next generation testing framework powered by Vite, with Jest-compatible API, ESM/TS/JSX support, and a unified config.
+keywords:
+  - vitest
+  - testing
+  - javascript
+  - typescript
+  - vite
+  - unit-testing
+  - test-runner
+  - jest-compatible

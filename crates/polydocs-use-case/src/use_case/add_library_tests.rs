@@ -5,13 +5,16 @@
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
 
+    use async_trait::async_trait;
     use polydocs_domain::{
-        BaseUrl, ClonerError, CommitSha, DocsPath, GitClient, Library, LibraryIdentifier,
-        LibraryName, MockCloner, MockDocStore, MockEmbedder, MockGitClient, MockParserRegistry,
-        MockUnitOfWork, MockUnitOfWorkRepositories, MockWriter, Preset, PresetIdentifier,
-        StalenessThresholds,
+        BaseUrl, BlameEntry, BlameLineInfo, ChunkContent, Chunker, ChunkingService, ClonerError,
+        CommitSha, DocsPath, GitClient, GitClientError, Library, LibraryIdentifier, LibraryName,
+        MockCloner, MockDocStore, MockEmbedder, MockGitClient, MockParserRegistry, MockUnitOfWork,
+        MockUnitOfWorkRepositories, MockWriter, ParsedDocument, Parser, ParserError,
+        ParserRegistry, Preset, PresetIdentifier, StalenessThresholds, Title,
     };
 
     use crate::dto::AddLibraryInput;
@@ -31,6 +34,8 @@ mod tests {
             DocsPath::new("docs").unwrap(),
             BaseUrl::new("https://nextjs.org/docs").unwrap(),
             vec!["md".to_string(), "mdx".to_string()],
+            None,
+            vec![],
         )
     }
 
@@ -77,6 +82,47 @@ mod tests {
             };
             let origin = format!("{}://{}", parsed.scheme(), host);
             self.trusted_origins.contains(&origin)
+        }
+
+        fn nearest<'a>(&'a self, name: &str, n: usize) -> Vec<&'a str> {
+            // Suggest the held preset's identifier when it is a close match,
+            // mirroring the production Jaro-Winkler >= 0.8 contract closely
+            // enough for the use-case-level assertions.
+            self.preset
+                .as_ref()
+                .map(|preset| preset.identifier.as_str())
+                .filter(|identifier| strsim::jaro_winkler(name, identifier) >= 0.8)
+                .into_iter()
+                .take(n)
+                .collect()
+        }
+    }
+
+    /// `PresetRegistry` whose `get` always misses but whose `nearest`
+    /// suggests its single held identifier when it is a close fuzzy match.
+    /// Used to exercise the PresetNotFound "did you mean" path.
+    struct SuggestingPresetRegistry {
+        identifier: String,
+    }
+
+    impl polydocs_domain::PresetRegistry for SuggestingPresetRegistry {
+        fn get<'a>(&'a self, _name: &str) -> Option<&'a Preset> {
+            None
+        }
+
+        fn all(&self) -> Vec<&Preset> {
+            Vec::new()
+        }
+
+        fn is_trusted_origin(&self, _url: &str) -> bool {
+            false
+        }
+
+        fn nearest<'a>(&'a self, name: &str, n: usize) -> Vec<&'a str> {
+            std::iter::once(self.identifier.as_str())
+                .filter(|identifier| strsim::jaro_winkler(name, identifier) >= 0.8)
+                .take(n)
+                .collect()
         }
     }
 
@@ -147,9 +193,48 @@ mod tests {
         let result = use_case.execute(input, &preset_registry).await;
 
         assert!(
-            matches!(result, Err(AddLibraryUseCaseError::PresetNotFound { ref name }) if name == "unknown-preset"),
+            matches!(result, Err(AddLibraryUseCaseError::PresetNotFound { ref name, .. }) if name == "unknown-preset"),
             "expected PresetNotFound, got: {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn preset_not_found_populates_did_you_mean_suggestions() {
+        // A typo'd preset name must surface a "did you mean" suggestion derived
+        // from PresetRegistry::nearest in the PresetNotFound error.
+        let repositories = MockUnitOfWorkRepositories::default();
+        let unit_of_work = MockUnitOfWork::with_repositories(repositories);
+
+        let use_case = AddLibraryUseCase::new(
+            Arc::new(unit_of_work),
+            Arc::new(MockCloner::new()),
+            Arc::new(MockParserRegistry::new()),
+            Arc::new(MockEmbedder::new()),
+            Arc::new(MockDocStore::new()),
+            std::env::temp_dir(),
+            Arc::new(MockGitClient::new()) as Arc<dyn GitClient>,
+        );
+
+        // `get` returns None (so the lookup misses) but the registry can still
+        // suggest a near-miss preset identifier through `nearest`.
+        let preset_registry = SuggestingPresetRegistry {
+            identifier: "nextjs".to_string(),
+        };
+        let input = add_input_for_preset("nextjss");
+
+        let result = use_case.execute(input, &preset_registry).await;
+
+        match result {
+            Err(AddLibraryUseCaseError::PresetNotFound { name, suggestions }) => {
+                assert_eq!(name, "nextjss");
+                assert_eq!(
+                    suggestions,
+                    vec!["nextjs".to_string()],
+                    "PresetNotFound must carry the nearest suggestion"
+                );
+            }
+            other => panic!("expected PresetNotFound with suggestions, got: {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -412,11 +497,14 @@ mod tests {
 
         let mut read_doc_store = MockDocStore::new();
         read_doc_store.expect_get_library().returning(|_| Ok(None));
+        // The library row is now upserted on the read store BEFORE blame (Stage
+        // 3.4), outside the Stage 5 UoW, so the blame_cache FK target exists.
+        read_doc_store.expect_upsert_library().returning(|_| Ok(()));
 
         let parser_registry = MockParserRegistry::new(); // no parsers → no files parsed
 
-        let mut uow_doc_store = MockDocStore::new();
-        uow_doc_store.expect_upsert_library().returning(|_| Ok(()));
+        // Stage 5 UoW no longer upserts the library; it only writes documents.
+        let uow_doc_store = MockDocStore::new();
 
         let mut writer = MockWriter::new();
         writer.expect_write_documents().returning(|_, _| Ok(0));
@@ -500,6 +588,203 @@ mod tests {
                 Err(AddLibraryUseCaseError::Clone(ClonerError::NotFound { .. }))
             ),
             "expected Clone error after trust bypass, got: {result:?}"
+        );
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Blame-before-write ordering (blame_cache FK target must already exist)
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /// Shared, ordered event log written by both the `DocStore` (read store) and
+    /// the `GitClient`. Used to assert that `upsert_library` happens BEFORE the
+    /// first `blame` interaction, so the `blame_cache.library -> libraries(name)`
+    /// foreign key target exists when the blame path persists a cache row.
+    type OrderLog = Arc<Mutex<Vec<&'static str>>>;
+
+    /// `Parser` stub producing one heading section of prose so the real
+    /// `ChunkingService` yields a non-empty `chunks_per_file`, which is the only
+    /// case that triggers the Stage 3.5 blame loop.
+    struct ProseParser;
+
+    #[async_trait]
+    impl Parser for ProseParser {
+        async fn parse(
+            &self,
+            _content: &str,
+            _path: &DocsPath,
+        ) -> Result<ParsedDocument, ParserError> {
+            Ok(ParsedDocument {
+                title: Some("Guide".to_string()),
+                headings: vec!["Guide".to_string()],
+                plain_text: "# Guide\n\nSome real prose content for chunking.".to_string(),
+                code_blocks: vec![],
+                function_signatures: vec![],
+            })
+        }
+
+        fn supported_extension(&self) -> &str {
+            "md"
+        }
+    }
+
+    struct ProseRegistry {
+        parser: ProseParser,
+    }
+
+    impl ParserRegistry for ProseRegistry {
+        fn get_parser<'a>(&'a self, extension: &str) -> Option<&'a dyn Parser> {
+            (extension == "md").then_some(&self.parser as &dyn Parser)
+        }
+
+        fn supported_extensions(&self) -> Vec<&'static str> {
+            vec!["md"]
+        }
+    }
+
+    /// `GitClient` that records the first `blame` call into the shared order log
+    /// and returns a single blame line. Mirrors the FK hazard: the real
+    /// `Git2GitClient::blame` would `upsert_blame_entry` here, hitting the
+    /// `blame_cache.library` FK.
+    struct RecordingGitClient {
+        log: OrderLog,
+    }
+
+    #[async_trait]
+    impl GitClient for RecordingGitClient {
+        async fn blame(
+            &self,
+            _repo_path: &Path,
+            library: &LibraryIdentifier,
+            file_path: &DocsPath,
+        ) -> Result<BlameEntry, GitClientError> {
+            self.log.lock().unwrap().push("blame");
+            let sha = CommitSha::new("abcdef0").unwrap();
+            let mut blame_lines = std::collections::HashMap::new();
+            blame_lines.insert(1u32, BlameLineInfo::new(sha.clone(), chrono::Utc::now()));
+            Ok(BlameEntry::new(
+                library.clone(),
+                file_path.clone(),
+                sha,
+                blame_lines,
+                chrono::Utc::now(),
+            ))
+        }
+
+        async fn log_commits_behind(
+            &self,
+            _repo_path: &Path,
+            _from_sha: &CommitSha,
+            _to_sha: &CommitSha,
+            _docs_path: &DocsPath,
+        ) -> Result<u64, GitClientError> {
+            Ok(0)
+        }
+    }
+
+    /// Asserts that the surviving prose file is chunkable (guards the fixture):
+    /// without a chunk, Stage 3.5 blame never runs and the test would vacuously
+    /// pass.
+    #[test]
+    fn prose_fixture_yields_at_least_one_chunk() {
+        let parsed = ParsedDocument {
+            title: Some("Guide".to_string()),
+            headings: vec!["Guide".to_string()],
+            plain_text: "# Guide\n\nSome real prose content for chunking.".to_string(),
+            code_blocks: vec![],
+            function_signatures: vec![],
+        };
+        let chunks = <ChunkingService as Chunker>::chunk(
+            &ChunkingService::default(),
+            &parsed,
+            &DocsPath::new("guide.md").unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !chunks.is_empty(),
+            "fixture must produce a chunk so blame runs"
+        );
+        // Title is exercised to keep the import meaningful and document intent.
+        let _ = Title::new("Guide").unwrap();
+        let _ = ChunkContent::new("Some real prose content.").unwrap();
+    }
+
+    #[tokio::test]
+    async fn library_is_upserted_before_blame_runs() {
+        // Regression guard for the blame_cache FK violation: the library row
+        // (the FK target of blame_cache.library) MUST be persisted before the
+        // Stage 3.5 blame loop, which the blame path uses to write blame_cache.
+        let log: OrderLog = Arc::new(Mutex::new(Vec::new()));
+
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let clone_dest = temp_dir.path().join("nextjs");
+        let docs_dir = clone_dest.join("docs");
+        std::fs::create_dir_all(&docs_dir).expect("create docs dir");
+        std::fs::write(docs_dir.join("guide.md"), b"# Guide\n\nProse.\n").expect("write guide.md");
+
+        let mut cloner = MockCloner::new();
+        cloner.expect_clone_sparse().returning(|_, _, _, _| {
+            Ok(CommitSha::new("abc123def456abc123def456abc123def456abc1").unwrap())
+        });
+
+        // The read-side DocStore: get_library => None, and upsert_library records
+        // its call into the shared log. This is the call the fix moves OUT of the
+        // Stage 5 UoW and BEFORE Stage 3.5 blame.
+        let mut read_doc_store = MockDocStore::new();
+        read_doc_store.expect_get_library().returning(|_| Ok(None));
+        let upsert_log = Arc::clone(&log);
+        read_doc_store.expect_upsert_library().returning(move |_| {
+            upsert_log.lock().unwrap().push("upsert_library");
+            Ok(())
+        });
+
+        // Stage 5 UoW: only write_documents now (no upsert_library inside it).
+        let mut uow_doc_store = MockDocStore::new();
+        uow_doc_store
+            .expect_upsert_library()
+            .never()
+            .returning(|_| Ok(()));
+        let mut writer = MockWriter::new();
+        writer.expect_write_documents().returning(|_, _| Ok(1));
+        let repositories = MockUnitOfWorkRepositories::new(uow_doc_store, writer);
+        let unit_of_work = MockUnitOfWork::with_repositories(repositories);
+
+        let registry = ProseRegistry {
+            parser: ProseParser,
+        };
+        let git_client: Arc<dyn GitClient> = Arc::new(RecordingGitClient {
+            log: Arc::clone(&log),
+        });
+
+        let use_case = AddLibraryUseCase::new(
+            Arc::new(unit_of_work),
+            Arc::new(cloner),
+            Arc::new(registry),
+            Arc::new(MockEmbedder::new()),
+            Arc::new(read_doc_store),
+            temp_dir.path().to_path_buf(),
+            git_client,
+        );
+
+        let preset = make_preset();
+        let preset_registry = MockPresetRegistryStub::with_preset(preset);
+        let input = add_input_for_preset("nextjs");
+
+        let result = use_case.execute(input, &preset_registry).await;
+        assert!(result.is_ok(), "expected Ok, got: {result:?}");
+
+        let events = log.lock().unwrap().clone();
+        let upsert_position = events
+            .iter()
+            .position(|event| *event == "upsert_library")
+            .expect("upsert_library must be recorded on the read store before the UoW");
+        let blame_position = events
+            .iter()
+            .position(|event| *event == "blame")
+            .expect("blame must be recorded (fixture must yield a chunk)");
+        assert!(
+            upsert_position < blame_position,
+            "library must be upserted BEFORE blame runs so the blame_cache FK \
+             target exists; got event order: {events:?}"
         );
     }
 }

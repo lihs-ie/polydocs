@@ -69,6 +69,14 @@ impl DocStore for FakeDocStore {
         unimplemented!()
     }
 
+    async fn nearest_library(
+        &self,
+        _: &str,
+        _: usize,
+    ) -> Result<Vec<LibraryIdentifier>, DocStoreError> {
+        unimplemented!()
+    }
+
     async fn delete_library(&self, _: &LibraryIdentifier) -> Result<(), DocStoreError> {
         unimplemented!()
     }

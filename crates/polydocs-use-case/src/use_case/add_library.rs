@@ -98,6 +98,11 @@ where
         let preset = preset_registry.get(preset_name).ok_or_else(|| {
             AddLibraryUseCaseError::PresetNotFound {
                 name: preset_name.to_string(),
+                suggestions: preset_registry
+                    .nearest(preset_name, 3)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
             }
         })?;
 
@@ -177,6 +182,29 @@ where
             })
             .collect();
 
+        // Stage 3.4: Persist the library row BEFORE blame. The Stage 3.5 blame
+        // path writes `blame_cache` rows keyed by `library`, and
+        // `blame_cache.library` is an FK onto `libraries(name)`; the target must
+        // already exist or the cache write fails the FK constraint. Done OUTSIDE
+        // the Stage 5 UoW (non-atomic with the document writes): if a later stage
+        // fails, the library row may persist with no documents — acceptable, the
+        // next `add` re-upserts it.
+        let library = build_library_with_sha(
+            library_identifier.clone(),
+            library_name,
+            repo_url,
+            branch,
+            docs_path.clone(),
+            base_url.clone(),
+            head_sha,
+        );
+        self.doc_store
+            .upsert_library(&library)
+            .await
+            .map_err(|error| AddLibraryUseCaseError::Validation {
+                reason: format!("failed to persist library before blame: {error}"),
+            })?;
+
         // Stage 3.5: File-level staleness — blame each file once (REQ-NF-003
         // per-file cache lives in the GitClient impl) and record the latest
         // author-time. `dest` is the clone destination (repo root); the blame
@@ -214,31 +242,15 @@ where
 
         let indexed_doc_count = documents.len() as u64;
 
-        // Stage 5: Write (UoW transaction)
-        let library = Library::new(
-            library_identifier.clone(),
-            library_name,
-            repo_url,
-            branch,
-            docs_path,
-            base_url,
-        );
-        let mut library_with_sha = library;
-        library_with_sha.update_synced_sha(head_sha, chrono::Utc::now());
-
+        // Stage 5: Write documents (UoW transaction). The library row was already
+        // upserted in Stage 3.4 (outside the UoW) so the blame_cache FK target
+        // exists; this transaction only writes the document chunks.
         // Capture the identifier string before moving `library_identifier` into the closure.
         let library_identifier_string = library_identifier.as_str().to_string();
 
         self.unit_of_work
             .execute(Box::new(move |repos| {
                 Box::pin(async move {
-                    repos
-                        .doc_store()
-                        .upsert_library(&library_with_sha)
-                        .await
-                        .map_err(|error| {
-                            polydocs_domain::UnitOfWorkError::Operation(error.to_string())
-                        })?;
                     repos
                         .writer()
                         .write_documents(&library_identifier, &documents)
@@ -450,6 +462,26 @@ where
             })
             .collect();
 
+        // Stage 3.4: Persist the library row BEFORE blame so the
+        // `blame_cache.library -> libraries(name)` FK target exists when the
+        // blame path writes a cache row (mirrors the preset-driven path). Done
+        // OUTSIDE the Stage 5 UoW; non-atomic with document writes by design.
+        let library = build_library_with_sha(
+            library_identifier.clone(),
+            library_name,
+            repo_url,
+            branch,
+            docs_path.clone(),
+            base_url.clone(),
+            head_sha,
+        );
+        self.doc_store
+            .upsert_library(&library)
+            .await
+            .map_err(|error| AddLibraryUseCaseError::Validation {
+                reason: format!("failed to persist library before blame: {error}"),
+            })?;
+
         // Stage 3.5: File-level staleness — blame each file once and record the
         // latest author-time (mirrors the preset-driven path).
         let last_updated_per_file = build_last_updated_per_file(
@@ -484,31 +516,15 @@ where
 
         let indexed_doc_count = documents.len() as u64;
 
-        // Stage 5: Write (UoW transaction)
-        let library = Library::new(
-            library_identifier.clone(),
-            library_name,
-            repo_url,
-            branch,
-            docs_path,
-            base_url,
-        );
-        let mut library_with_sha = library;
-        library_with_sha.update_synced_sha(head_sha, chrono::Utc::now());
-
+        // Stage 5: Write documents (UoW transaction). The library row was already
+        // upserted in Stage 3.4 (outside the UoW); this transaction only writes
+        // the document chunks.
         // Capture the identifier string before moving `library_identifier` into the closure.
         let library_identifier_string = library_identifier.as_str().to_string();
 
         self.unit_of_work
             .execute(Box::new(move |repos| {
                 Box::pin(async move {
-                    repos
-                        .doc_store()
-                        .upsert_library(&library_with_sha)
-                        .await
-                        .map_err(|error| {
-                            polydocs_domain::UnitOfWorkError::Operation(error.to_string())
-                        })?;
                     repos
                         .writer()
                         .write_documents(&library_identifier, &documents)
@@ -630,6 +646,26 @@ async fn build_last_updated_per_file(
         last_updated_per_file.insert(file_path.clone(), last_updated);
     }
     last_updated_per_file
+}
+
+/// Builds a `Library` entity and stamps its synced SHA / synced-at time.
+///
+/// Constructed once and persisted in Stage 3.4 (before blame) so the
+/// `blame_cache.library` foreign key target exists by the time the blame path
+/// writes a cache row.
+#[allow(clippy::too_many_arguments)]
+fn build_library_with_sha(
+    identifier: LibraryIdentifier,
+    name: LibraryName,
+    repo: BaseUrl,
+    branch: String,
+    docs_path: DocsPath,
+    base_url: BaseUrl,
+    head_sha: polydocs_domain::CommitSha,
+) -> Library {
+    let mut library = Library::new(identifier, name, repo, branch, docs_path, base_url);
+    library.update_synced_sha(head_sha, Utc::now());
+    library
 }
 
 /// Derives a `LibraryIdentifier` from the preset's identifier field.

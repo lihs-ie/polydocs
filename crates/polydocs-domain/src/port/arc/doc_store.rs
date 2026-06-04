@@ -70,6 +70,14 @@ where
         self.as_ref().list_libraries().await
     }
 
+    async fn nearest_library(
+        &self,
+        name: &str,
+        n: usize,
+    ) -> Result<Vec<LibraryIdentifier>, DocStoreError> {
+        self.as_ref().nearest_library(name, n).await
+    }
+
     async fn delete_library(&self, identifier: &LibraryIdentifier) -> Result<(), DocStoreError> {
         self.as_ref().delete_library(identifier).await
     }

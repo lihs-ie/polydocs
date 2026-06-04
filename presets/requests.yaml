@@ -1,0 +1,18 @@
+identifier: requests
+name: Requests
+repo: https://github.com/psf/requests
+branch: main
+docs_path: docs
+base_url: https://requests.readthedocs.io/en/latest/
+extensions:
+  - rst
+description: 'Requests: a simple, elegant Python HTTP library for sending HTTP/1.1 requests.'
+keywords:
+  - python
+  - http
+  - http-client
+  - requests
+  - rest-api
+  - urllib
+  - web
+  - networking

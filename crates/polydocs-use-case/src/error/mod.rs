@@ -12,7 +12,12 @@ use polydocs_domain::service::HybridSearchError;
 #[derive(Debug, thiserror::Error)]
 pub enum SearchUseCaseError {
     #[error("library not found: {name}")]
-    LibraryNotFound { name: String },
+    LibraryNotFound {
+        name: String,
+        /// Closest fuzzy-matched indexed library identifiers, best-match first.
+        /// Empty when nothing is similar enough to suggest.
+        suggestions: Vec<String>,
+    },
 
     #[error("search failed: {0}")]
     Search(#[from] HybridSearchError),
@@ -34,7 +39,12 @@ pub enum SearchUseCaseError {
 #[derive(Debug, thiserror::Error)]
 pub enum AddLibraryUseCaseError {
     #[error("preset not found: {name}")]
-    PresetNotFound { name: String },
+    PresetNotFound {
+        name: String,
+        /// Closest fuzzy-matched preset identifiers, best-match first.
+        /// Empty when nothing is similar enough to suggest.
+        suggestions: Vec<String>,
+    },
 
     #[error("library already exists: {identifier}")]
     AlreadyExists { identifier: String },

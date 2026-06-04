@@ -343,6 +343,25 @@ impl DocStore for SqliteDocStore {
             .collect()
     }
 
+    async fn nearest_library(
+        &self,
+        name: &str,
+        n: usize,
+    ) -> Result<Vec<LibraryIdentifier>, DocStoreError> {
+        let _transaction_guard = self.transaction_guard().await;
+        let conn = self.connection.lock().await;
+        let mut statement = conn
+            .prepare("SELECT name FROM libraries")
+            .map_err(|err| map_sqlite_error(err, None))?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|err| map_sqlite_error(err, None))?;
+        let names = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| map_sqlite_error(err, None))?;
+        Ok(nearest_library_names(&names, name, n))
+    }
+
     async fn delete_library(&self, identifier: &LibraryIdentifier) -> Result<(), DocStoreError> {
         let _transaction_guard = self.transaction_guard().await;
         let conn = self.connection.lock().await;
@@ -550,6 +569,39 @@ impl DocStore for SqliteDocStore {
             index_error_count: index_error_count as u64,
         })
     }
+}
+
+/// Threshold above which a Jaro-Winkler similarity score counts as a
+/// "did you mean" candidate. Matches the use-case preset registry threshold so
+/// CLI/MCP suggestions behave consistently across both surfaces.
+const NEAREST_LIBRARY_SIMILARITY_THRESHOLD: f64 = 0.8;
+
+/// Ranks `candidates` by Jaro-Winkler similarity to `query`, keeps only those
+/// at or above [`NEAREST_LIBRARY_SIMILARITY_THRESHOLD`], and returns the top
+/// `n` as parsed [`LibraryIdentifier`]s, best-match first.
+///
+/// Ties on score are broken by the candidate name (ascending) for determinism.
+/// Names that fail `LibraryIdentifier::new` (should not happen for stored rows)
+/// are silently dropped rather than surfaced as an error.
+fn nearest_library_names(candidates: &[String], query: &str, n: usize) -> Vec<LibraryIdentifier> {
+    let mut scored: Vec<(f64, &str)> = candidates
+        .iter()
+        .map(|candidate| (strsim::jaro_winkler(query, candidate), candidate.as_str()))
+        .filter(|(score, _)| *score >= NEAREST_LIBRARY_SIMILARITY_THRESHOLD)
+        .collect();
+
+    scored.sort_by(|(left_score, left_name), (right_score, right_name)| {
+        right_score
+            .partial_cmp(left_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left_name.cmp(right_name))
+    });
+
+    scored
+        .into_iter()
+        .take(n)
+        .filter_map(|(_, candidate)| LibraryIdentifier::new(candidate).ok())
+        .collect()
 }
 
 fn document_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Document, DocStoreError>> {
@@ -761,4 +813,49 @@ fn map_sqlite_error(error: rusqlite::Error, query: Option<&str>) -> DocStoreErro
 fn is_fts5_syntax_error(error: &rusqlite::Error) -> bool {
     let message = error.to_string().to_ascii_lowercase();
     message.contains("fts5") && message.contains("syntax")
+}
+
+#[cfg(test)]
+mod nearest_library_tests {
+    use super::nearest_library_names;
+
+    fn names(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn suggests_close_match_above_threshold() {
+        let candidates = names(&["nextjs", "react", "tokio"]);
+        let suggestions = nearest_library_names(&candidates, "nextjss", 3);
+        assert_eq!(
+            suggestions
+                .iter()
+                .map(|identifier| identifier.as_str())
+                .collect::<Vec<_>>(),
+            vec!["nextjs"],
+            "nearest('nextjss') must suggest 'nextjs'"
+        );
+    }
+
+    #[test]
+    fn suggests_nothing_for_unrelated_query() {
+        let candidates = names(&["nextjs", "react", "tokio"]);
+        let suggestions = nearest_library_names(&candidates, "python", 3);
+        assert!(
+            suggestions.is_empty(),
+            "nearest('python') must suggest nothing, got: {suggestions:?}"
+        );
+    }
+
+    #[test]
+    fn caps_at_n_and_orders_best_first() {
+        let candidates = names(&["react", "preact", "reactjs"]);
+        let suggestions = nearest_library_names(&candidates, "react", 2);
+        assert_eq!(suggestions.len(), 2, "must cap at n=2");
+        assert_eq!(
+            suggestions[0].as_str(),
+            "react",
+            "exact match must rank first"
+        );
+    }
 }

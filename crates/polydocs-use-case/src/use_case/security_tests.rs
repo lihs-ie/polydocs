@@ -75,6 +75,10 @@ mod tests {
                 }
             })
         }
+
+        fn nearest<'a>(&'a self, _name: &str, _n: usize) -> Vec<&'a str> {
+            Vec::new()
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -204,6 +208,9 @@ mod tests {
 
         let mut read_doc_store = MockDocStore::new();
         read_doc_store.expect_get_library().returning(|_| Ok(None));
+        // The library row is upserted on the read store BEFORE blame (Stage 3.4),
+        // outside the Stage 5 UoW, so the blame_cache FK target exists.
+        read_doc_store.expect_upsert_library().returning(|_| Ok(()));
 
         let repositories = MockUnitOfWorkRepositories::default();
         let _unit_of_work = MockUnitOfWork::with_repositories(repositories);
@@ -213,8 +220,8 @@ mod tests {
         let clone_dest = temp_dir.path().join("repo");
         std::fs::create_dir_all(clone_dest.join("docs")).expect("create docs dir");
 
-        let mut uow_doc_store = MockDocStore::new();
-        uow_doc_store.expect_upsert_library().returning(|_| Ok(()));
+        // Stage 5 UoW no longer upserts the library; it only writes documents.
+        let uow_doc_store = MockDocStore::new();
 
         let mut writer = polydocs_domain::MockWriter::new();
         writer.expect_write_documents().returning(|_, _| Ok(0));

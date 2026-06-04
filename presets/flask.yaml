@@ -1,0 +1,18 @@
+identifier: flask
+name: Flask
+repo: https://github.com/pallets/flask
+branch: main
+docs_path: docs
+base_url: https://flask.palletsprojects.com/
+extensions:
+  - rst
+description: Lightweight Python WSGI web micro-framework for building web applications and APIs.
+keywords:
+  - python
+  - web framework
+  - wsgi
+  - micro-framework
+  - backend
+  - rest api
+  - pallets
+  - jinja2

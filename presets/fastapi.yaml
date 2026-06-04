@@ -1,0 +1,18 @@
+identifier: fastapi
+name: FastAPI
+repo: https://github.com/fastapi/fastapi
+branch: master
+docs_path: docs/en/docs
+base_url: https://fastapi.tiangolo.com/
+extensions:
+  - md
+description: Modern, high-performance Python web framework for building APIs based on standard type hints (Starlette + Pydantic).
+keywords:
+  - python
+  - web framework
+  - rest api
+  - asgi
+  - pydantic
+  - starlette
+  - openapi
+  - type hints

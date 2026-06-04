@@ -1,0 +1,18 @@
+identifier: tailwindcss
+name: Tailwind CSS
+repo: https://github.com/tailwindlabs/tailwindcss.com
+branch: main
+docs_path: src/docs
+base_url: https://tailwindcss.com/docs
+extensions:
+  - mdx
+description: Utility-first CSS framework for rapidly building custom user interfaces directly in your HTML markup.
+keywords:
+  - css
+  - tailwind
+  - utility-first
+  - frontend
+  - web-design
+  - styling
+  - ui
+  - html

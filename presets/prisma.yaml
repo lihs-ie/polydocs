@@ -1,0 +1,18 @@
+identifier: prisma
+name: Prisma
+repo: https://github.com/prisma/web
+branch: main
+docs_path: apps/docs/content/docs
+base_url: https://www.prisma.io/docs
+extensions:
+  - mdx
+description: Next-generation type-safe ORM and managed Postgres platform for Node.js and TypeScript.
+keywords:
+  - orm
+  - typescript
+  - nodejs
+  - database
+  - postgres
+  - prisma-client
+  - data-modeling
+  - migrations

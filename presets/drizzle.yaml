@@ -1,0 +1,18 @@
+identifier: drizzle
+name: Drizzle ORM
+repo: https://github.com/drizzle-team/drizzle-orm-docs
+branch: main
+docs_path: src/content/docs
+base_url: https://orm.drizzle.team
+extensions:
+  - mdx
+description: Headless TypeScript ORM for SQL databases (PostgreSQL, MySQL, SQLite) with type-safe queries and schema migrations.
+keywords:
+  - typescript
+  - orm
+  - database
+  - sql
+  - postgresql
+  - mysql
+  - sqlite
+  - drizzle-kit

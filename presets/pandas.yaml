@@ -1,0 +1,18 @@
+identifier: pandas
+name: pandas
+repo: https://github.com/pandas-dev/pandas
+branch: main
+docs_path: doc/source
+base_url: https://pandas.pydata.org/docs/
+extensions:
+  - rst
+description: Fast, powerful, flexible data analysis and manipulation library for Python, built on labeled DataFrame and Series structures.
+keywords:
+  - python
+  - dataframe
+  - data-analysis
+  - data-science
+  - tabular-data
+  - numpy
+  - pydata
+  - time-series

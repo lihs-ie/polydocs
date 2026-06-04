@@ -1,0 +1,19 @@
+identifier: langchain
+name: LangChain
+repo: https://github.com/langchain-ai/docs
+branch: main
+docs_path: src/oss
+base_url: https://docs.langchain.com/oss
+extensions:
+  - mdx
+  - md
+description: Python/JS framework for building LLM applications, agents, and RAG pipelines via composable chains.
+keywords:
+  - langchain
+  - llm
+  - agents
+  - rag
+  - python
+  - typescript
+  - langgraph
+  - ai-framework

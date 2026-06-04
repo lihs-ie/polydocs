@@ -42,6 +42,11 @@ impl ValidatePresetsUseCase {
                     return Err(ValidatePresetsUseCaseError::RegistryLoad(
                         polydocs_domain::PresetError::NotFound {
                             name: name.to_string(),
+                            suggestions: preset_registry
+                                .nearest(name, 3)
+                                .into_iter()
+                                .map(str::to_string)
+                                .collect(),
                         },
                     ));
                 }
@@ -128,6 +133,8 @@ mod tests {
             DocsPath::new("docs").unwrap(),
             BaseUrl::new("https://example.com/docs").unwrap(),
             vec!["md".to_string()],
+            None,
+            vec![],
         )
     }
 
@@ -153,6 +160,8 @@ mod tests {
     async fn returns_error_for_unknown_preset() {
         let mut registry = MockPresetRegistry::new();
         registry.expect_get().returning(|_| None);
+        // The not-found path now also computes "did you mean" suggestions.
+        registry.expect_nearest().returning(|_, _| Vec::new());
 
         let use_case = ValidatePresetsUseCase::new();
         let input = ValidatePresetsInput {

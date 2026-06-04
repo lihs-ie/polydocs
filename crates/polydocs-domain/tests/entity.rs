@@ -144,6 +144,8 @@ fn preset_new_keeps_repository_fields_and_extensions() {
         test_docs_path(),
         BaseUrl::new("https://docs.example.com").unwrap(),
         vec!["md".to_string(), "mdx".to_string()],
+        Some("The Rust Programming Language book.".to_string()),
+        vec!["rust".to_string(), "language".to_string()],
     );
 
     assert_eq!(preset.identifier.as_str(), "rust-book");
@@ -153,4 +155,12 @@ fn preset_new_keeps_repository_fields_and_extensions() {
     assert_eq!(preset.docs_path.as_str(), "src/doc");
     assert_eq!(preset.base_url.as_str(), "https://docs.example.com");
     assert_eq!(preset.extensions, vec!["md".to_string(), "mdx".to_string()]);
+    assert_eq!(
+        preset.description.as_deref(),
+        Some("The Rust Programming Language book.")
+    );
+    assert_eq!(
+        preset.keywords,
+        vec!["rust".to_string(), "language".to_string()]
+    );
 }

@@ -1,0 +1,18 @@
+identifier: zod
+name: Zod
+repo: https://github.com/colinhacks/zod
+branch: main
+docs_path: packages/docs/content
+base_url: https://zod.dev
+extensions:
+  - mdx
+description: TypeScript-first schema validation library with static type inference.
+keywords:
+  - typescript
+  - javascript
+  - schema-validation
+  - type-inference
+  - runtime-validation
+  - data-parsing
+  - form-validation
+  - json-schema

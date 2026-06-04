@@ -132,9 +132,21 @@ impl Infrastructure {
 
         let parser_registry = Arc::new(DefaultParserRegistry::new());
 
+        // A user-supplied presets directory fully overrides the bundled set.
+        // Otherwise we embed the curated presets shipped with the binary; an
+        // empty registry is only the last-resort fallback when even the bundled
+        // presets fail to load (they are validated in CI, so this is rare).
         let preset_registry = match resolve_presets_dir() {
             Some(dir) => Arc::new(YamlPresetRegistry::load(&dir)?),
-            None => Arc::new(YamlPresetRegistry::empty()),
+            None => match YamlPresetRegistry::bundled() {
+                Ok(registry) => Arc::new(registry),
+                Err(error) => {
+                    tracing::warn!(
+                        "bundled presets failed to load, falling back to empty registry: {error}"
+                    );
+                    Arc::new(YamlPresetRegistry::empty())
+                }
+            },
         };
 
         Ok(Self {
@@ -501,14 +513,27 @@ impl McpBackend for RealMcpBackend {
 
 fn map_search_error(error: SearchUseCaseError) -> BackendFailure {
     match error {
-        SearchUseCaseError::LibraryNotFound { name } => BackendFailure {
+        SearchUseCaseError::LibraryNotFound { name, suggestions } => BackendFailure {
             kind: McpErrorKind::LibraryNotFound,
-            detail: format!("library not found: {name}"),
+            detail: format!(
+                "library not found: {name}{}",
+                format_did_you_mean_suffix(&suggestions)
+            ),
         },
         other => BackendFailure {
             kind: McpErrorKind::StorageFailure,
             detail: format!("search failed: {other}"),
         },
+    }
+}
+
+/// Builds a trailing "; did you mean: X, Y, Z?" fragment for MCP error
+/// messages, or an empty string when there are no suggestions.
+fn format_did_you_mean_suffix(suggestions: &[String]) -> String {
+    if suggestions.is_empty() {
+        String::new()
+    } else {
+        format!("; did you mean: {}?", suggestions.join(", "))
     }
 }
 

@@ -1,0 +1,19 @@
+identifier: express
+name: Express
+repo: https://github.com/expressjs/expressjs.com
+branch: main
+docs_path: src/content/docs/en
+base_url: https://expressjs.com/
+extensions:
+  - md
+  - mdx
+description: Fast, unopinionated, minimalist web framework for Node.js.
+keywords:
+  - node.js
+  - javascript
+  - web framework
+  - http server
+  - routing
+  - middleware
+  - rest api
+  - backend

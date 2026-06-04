@@ -599,8 +599,11 @@ async fn run_add(
             Err(error) => {
                 use polydocs_use_case::error::AddLibraryUseCaseError;
                 match &error {
-                    AddLibraryUseCaseError::PresetNotFound { .. } => {
+                    AddLibraryUseCaseError::PresetNotFound { suggestions, .. } => {
                         eprintln!("error: {error}");
+                        if let Some(hint) = format_did_you_mean(suggestions) {
+                            eprintln!("{hint}");
+                        }
                         1
                     }
                     AddLibraryUseCaseError::AlreadyExists { .. } => {
@@ -667,8 +670,11 @@ async fn run_add(
             Err(error) => {
                 use polydocs_use_case::error::AddLibraryUseCaseError;
                 match &error {
-                    AddLibraryUseCaseError::PresetNotFound { .. } => {
+                    AddLibraryUseCaseError::PresetNotFound { suggestions, .. } => {
                         eprintln!("error: {error}");
+                        if let Some(hint) = format_did_you_mean(suggestions) {
+                            eprintln!("{hint}");
+                        }
                         1
                     }
                     AddLibraryUseCaseError::AlreadyExists { .. } => {
@@ -838,8 +844,14 @@ async fn run_search(
 
     let output = match use_case.execute(input).await {
         Ok(output) => output,
-        Err(polydocs_use_case::error::SearchUseCaseError::LibraryNotFound { name }) => {
+        Err(polydocs_use_case::error::SearchUseCaseError::LibraryNotFound {
+            name,
+            suggestions,
+        }) => {
             eprintln!("error: library '{name}' not found");
+            if let Some(hint) = format_did_you_mean(&suggestions) {
+                eprintln!("{hint}");
+            }
             return 1;
         }
         Err(error) => {
@@ -1380,6 +1392,19 @@ fn parse_cron_to_interval_secs(expr: &str) -> Result<u64, String> {
 
     eprintln!("[EXPERIMENTAL] cron '{expr}': unsupported pattern, defaulting to hourly (3600s)");
     Ok(3600)
+}
+
+/// Formats a "did you mean" hint line from fuzzy-match suggestions.
+///
+/// Returns `None` when there are no suggestions so the caller can skip printing
+/// an empty hint. Otherwise the suggestions are joined as
+/// `did you mean: a, b, c?`.
+fn format_did_you_mean(suggestions: &[String]) -> Option<String> {
+    if suggestions.is_empty() {
+        None
+    } else {
+        Some(format!("did you mean: {}?", suggestions.join(", ")))
+    }
 }
 
 /// Maps an age in days to a staleness band string for the list table output.
@@ -1966,5 +1991,20 @@ mod tests {
     #[test]
     fn cron_invalid_field_count_returns_error() {
         assert!(parse_cron_to_interval_secs("* * *").is_err());
+    }
+
+    // --- did-you-mean hint -----------------------------------------------------
+
+    #[test]
+    fn format_did_you_mean_none_when_empty() {
+        assert_eq!(format_did_you_mean(&[]), None);
+    }
+
+    #[test]
+    fn format_did_you_mean_joins_suggestions() {
+        assert_eq!(
+            format_did_you_mean(&["next.js".to_string(), "nuxt".to_string()]),
+            Some("did you mean: next.js, nuxt?".to_string())
+        );
     }
 }

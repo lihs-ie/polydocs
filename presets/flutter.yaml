@@ -1,0 +1,18 @@
+identifier: flutter
+name: Flutter
+repo: https://github.com/flutter/website
+branch: main
+docs_path: sites/docs/src/content
+base_url: https://docs.flutter.dev
+extensions:
+  - md
+description: Flutter is Google's open-source UI toolkit for building natively compiled multi-platform apps from a single Dart codebase.
+keywords:
+  - flutter
+  - dart
+  - mobile
+  - cross-platform
+  - ui-toolkit
+  - ios
+  - android
+  - widgets

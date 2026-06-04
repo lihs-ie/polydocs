@@ -1,0 +1,18 @@
+identifier: hono
+name: Hono
+repo: https://github.com/honojs/website
+branch: main
+docs_path: docs
+base_url: https://hono.dev
+extensions:
+  - md
+description: Small, simple, and ultrafast web framework built on Web Standards, runnable on any JavaScript runtime.
+keywords:
+  - javascript
+  - typescript
+  - web-framework
+  - edge
+  - cloudflare-workers
+  - deno
+  - bun
+  - http

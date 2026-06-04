@@ -1,0 +1,18 @@
+identifier: pydantic
+name: Pydantic
+repo: https://github.com/pydantic/pydantic
+branch: main
+docs_path: docs
+base_url: https://docs.pydantic.dev/
+extensions:
+  - md
+description: Data validation library for Python using type hints; the core of the Pydantic ecosystem (v2).
+keywords:
+  - python
+  - data-validation
+  - type-hints
+  - serialization
+  - json-schema
+  - pydantic
+  - settings
+  - parsing
