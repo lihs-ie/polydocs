@@ -9,7 +9,7 @@ use crate::error::ListLibrariesUseCaseError;
 /// DD-104: ListLibrariesUseCase (UC-004 / UC-010).
 ///
 /// Lists all indexed libraries enriched with:
-/// - `chunk_count` — number of indexed document chunks.
+/// - `total_chunks` — number of indexed document chunks.
 /// - `last_indexed` — ISO 8601 timestamp of the last sync.
 /// - `commits_behind` — remote commits not yet reflected in the index (0 when
 ///   unknown; GitClient calls happen in Sync, not List).
@@ -47,9 +47,8 @@ where
 
     /// Returns all indexed libraries with freshness metadata.
     ///
-    /// `commits_behind` is always `0` in v1 because comparing remote HEAD
-    /// requires network access; the Sync use case updates `last_synced_sha`
-    /// after each pull.
+    /// `commits_behind` reflects the value stored by the last `polydocs
+    /// outdated` remote check (0 when up to date or never checked).
     pub async fn execute(
         &self,
         _input: ListLibrariesInput,
@@ -59,7 +58,7 @@ where
 
         let mut items = Vec::with_capacity(libraries.len());
         for library in &libraries {
-            let chunk_count = self
+            let total_chunks = self
                 .doc_store
                 .count_documents_by_library(&library.identifier)
                 .await?;
@@ -79,13 +78,14 @@ where
                     .unwrap_or(StalenessBand::Fresh),
             );
 
-            // `commits_behind` defaults to 0 in v1; updated by `SyncLibraryUseCase`.
-            let commits_behind: u64 = 0;
+            // `commits_behind` is the value persisted by the last `polydocs
+            // outdated` remote check (0 when up to date or never checked).
+            let commits_behind: u64 = library.commits_behind;
 
             items.push(LibrarySummaryItem {
                 name: library.identifier.as_str().to_string(),
                 version: None,
-                chunk_count,
+                total_chunks,
                 last_indexed,
                 commits_behind,
                 oldest_age_days,
@@ -158,7 +158,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn returns_library_with_chunk_count() {
+    async fn returns_library_with_total_chunks() {
         let library = make_library("tokio");
 
         let mut doc_store = MockDocStore::new();
@@ -178,8 +178,27 @@ mod tests {
         assert_eq!(output.libraries.len(), 1);
         let item = &output.libraries[0];
         assert_eq!(item.name, "tokio");
-        assert_eq!(item.chunk_count, 42);
+        assert_eq!(item.total_chunks, 42);
         assert_eq!(item.commits_behind, 0);
+    }
+
+    #[tokio::test]
+    async fn surfaces_persisted_commits_behind() {
+        let mut library = make_library("tokio");
+        library.commits_behind = 4;
+        let mut doc_store = MockDocStore::new();
+        doc_store
+            .expect_list_libraries()
+            .returning(move || Ok(vec![library.clone()]));
+        doc_store
+            .expect_count_documents_by_library()
+            .returning(|_| Ok(10));
+        let use_case = ListLibrariesUseCase::new(Arc::new(doc_store));
+        let output = use_case
+            .execute(ListLibrariesInput::default())
+            .await
+            .unwrap();
+        assert_eq!(output.libraries[0].commits_behind, 4);
     }
 
     #[tokio::test]

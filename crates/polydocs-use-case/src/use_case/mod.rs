@@ -1,6 +1,7 @@
 pub mod add_library;
 #[cfg(test)]
 mod add_library_tests;
+pub mod check_outdated;
 pub mod eval_retrieval;
 pub mod get_metrics;
 pub mod list_libraries;
@@ -16,6 +17,7 @@ mod sync_library_tests;
 pub mod validate_presets;
 
 pub use add_library::{AddLibraryManualUseCase, AddLibraryUseCase};
+pub use check_outdated::CheckOutdatedUseCase;
 pub use eval_retrieval::EvalRetrievalUseCase;
 pub use get_metrics::GetMetricsUseCase;
 pub use list_libraries::ListLibrariesUseCase;

@@ -81,8 +81,27 @@ where
             .max(1);
 
         let now = Utc::now();
-        let staleness_info =
-            StalenessCalculator::calculate(&document, now, &self.default_thresholds, None, None, 0);
+        // Local DB read (never network) so the chunk reflects the honest origin
+        // comparison persisted by `polydocs outdated`; a lookup failure
+        // soft-degrades to "freshness unknown".
+        let library_record = self
+            .doc_store
+            .get_library(&document.library)
+            .await
+            .ok()
+            .flatten();
+        let staleness_info = StalenessCalculator::calculate(
+            &document,
+            now,
+            &self.default_thresholds,
+            library_record
+                .as_ref()
+                .and_then(|l| l.last_synced_sha.as_ref()),
+            library_record
+                .as_ref()
+                .and_then(|l| l.origin_head_sha.as_ref()),
+            library_record.as_ref().map_or(0, |l| l.commits_behind),
+        );
 
         let band_str = staleness_band_label(staleness_info.staleness_band);
 
@@ -183,8 +202,24 @@ where
         // so the first document is representative.
         let head = &documents[0];
         let now = Utc::now();
-        let staleness_info =
-            StalenessCalculator::calculate(head, now, &self.default_thresholds, None, None, 0);
+        let library_record = self
+            .doc_store
+            .get_library(&head.library)
+            .await
+            .ok()
+            .flatten();
+        let staleness_info = StalenessCalculator::calculate(
+            head,
+            now,
+            &self.default_thresholds,
+            library_record
+                .as_ref()
+                .and_then(|l| l.last_synced_sha.as_ref()),
+            library_record
+                .as_ref()
+                .and_then(|l| l.origin_head_sha.as_ref()),
+            library_record.as_ref().map_or(0, |l| l.commits_behind),
+        );
 
         Ok(ReadDocumentOutput {
             library: head.library.as_str().to_string(),
@@ -363,6 +398,7 @@ mod tests {
         doc_store
             .expect_count_chunks_by_path()
             .returning(|_, _| Ok(3));
+        doc_store.expect_get_library().returning(|_| Ok(None));
 
         let use_case = ReadDocumentUseCase::new(Arc::new(doc_store));
         let output = use_case
@@ -421,6 +457,7 @@ mod tests {
         doc_store
             .expect_count_chunks_by_path()
             .returning(|_, _| Ok(1));
+        doc_store.expect_get_library().returning(|_| Ok(None));
 
         let use_case = ReadDocumentUseCase::new(Arc::new(doc_store));
         let output = use_case
@@ -475,6 +512,7 @@ mod tests {
                 chunk(11, 1, "Beta", "fn two()"),
             ])
         });
+        doc_store.expect_get_library().returning(|_| Ok(None));
 
         let use_case = ReadDocumentUseCase::new(Arc::new(doc_store));
         let output = use_case
@@ -608,6 +646,7 @@ mod tests {
         doc_store
             .expect_count_chunks_by_path()
             .returning(|_, _| Ok(1));
+        doc_store.expect_get_library().returning(|_| Ok(None));
 
         let use_case = ReadDocumentUseCase::new(Arc::new(doc_store));
         let output = use_case

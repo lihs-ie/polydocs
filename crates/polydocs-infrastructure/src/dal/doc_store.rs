@@ -274,7 +274,7 @@ impl DocStore for SqliteDocStore {
             "SELECT
                 name, display_name, repo, branch, docs_path, base_url, last_synced_sha, last_synced_at,
                 staleness_fresh_days, staleness_recent_days, staleness_stale_days,
-                description, keywords
+                description, keywords, commits_behind, origin_head_sha, checked_at
              FROM libraries
              WHERE name = ?1",
             [identifier.as_str()],
@@ -292,9 +292,9 @@ impl DocStore for SqliteDocStore {
             "INSERT INTO libraries (
                 name, display_name, repo, branch, docs_path, base_url, last_synced_sha, last_synced_at,
                 staleness_fresh_days, staleness_recent_days, staleness_stale_days,
-                description, keywords
+                description, keywords, commits_behind, origin_head_sha, checked_at
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT(name) DO UPDATE SET
                 display_name = excluded.display_name,
                 repo = excluded.repo,
@@ -307,7 +307,10 @@ impl DocStore for SqliteDocStore {
                 staleness_recent_days = excluded.staleness_recent_days,
                 staleness_stale_days = excluded.staleness_stale_days,
                 description = excluded.description,
-                keywords = excluded.keywords",
+                keywords = excluded.keywords,
+                commits_behind = excluded.commits_behind,
+                origin_head_sha = excluded.origin_head_sha,
+                checked_at = excluded.checked_at",
             params![
                 library.identifier.as_str(),
                 library.name.as_str(),
@@ -322,6 +325,33 @@ impl DocStore for SqliteDocStore {
                 i64::from(library.staleness_thresholds.stale_days),
                 library.description.as_deref(),
                 encode_keywords(&library.keywords)?,
+                library.commits_behind as i64,
+                library.origin_head_sha.as_ref().map(|sha| sha.as_str()),
+                library.checked_at.map(|time| time.to_rfc3339()),
+            ],
+        )
+        .map_err(|err| map_sqlite_error(err, None))?;
+        Ok(())
+    }
+
+    async fn update_library_freshness(
+        &self,
+        identifier: &LibraryIdentifier,
+        commits_behind: u64,
+        origin_head_sha: &CommitSha,
+        checked_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), DocStoreError> {
+        let _transaction_guard = self.transaction_guard().await;
+        let conn = self.connection.lock().await;
+        conn.execute(
+            "UPDATE libraries
+             SET commits_behind = ?1, origin_head_sha = ?2, checked_at = ?3
+             WHERE name = ?4",
+            params![
+                commits_behind as i64,
+                origin_head_sha.as_str(),
+                checked_at.to_rfc3339(),
+                identifier.as_str(),
             ],
         )
         .map_err(|err| map_sqlite_error(err, None))?;
@@ -336,7 +366,7 @@ impl DocStore for SqliteDocStore {
                 "SELECT
                     name, display_name, repo, branch, docs_path, base_url, last_synced_sha, last_synced_at,
                     staleness_fresh_days, staleness_recent_days, staleness_stale_days,
-                    description, keywords
+                    description, keywords, commits_behind, origin_head_sha, checked_at
                  FROM libraries
                  ORDER BY name",
             )
@@ -665,6 +695,9 @@ fn library_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Library,
     let stale_days = row.get::<_, i64>(10)?;
     let description = row.get::<_, Option<String>>(11)?;
     let keywords = row.get::<_, String>(12)?;
+    let commits_behind = row.get::<_, i64>(13)?;
+    let origin_head_sha = row.get::<_, Option<String>>(14)?;
+    let checked_at = row.get::<_, Option<String>>(15)?;
 
     Ok((|| {
         let identifier = LibraryIdentifier::new(identifier).map_err(corruption_from_validation)?;
@@ -693,6 +726,18 @@ fn library_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Library,
                 parse_time(synced_at)?,
             );
         }
+        // `update_synced_sha` optimistically marks the library current; the
+        // persisted columns are the source of truth for the last remote
+        // (`outdated`) check, so restore them here.
+        library.commits_behind = u64::try_from(commits_behind).unwrap_or(0);
+        library.origin_head_sha = match origin_head_sha {
+            Some(sha) => Some(CommitSha::new(sha).map_err(corruption_from_validation)?),
+            None => None,
+        };
+        library.checked_at = match checked_at {
+            Some(at) => Some(parse_time(&at)?),
+            None => None,
+        };
         Ok(library)
     })())
 }

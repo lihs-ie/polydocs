@@ -5,7 +5,7 @@ pub mod use_case;
 
 pub use preset::YamlPresetRegistry;
 pub use use_case::{
-    AddLibraryManualUseCase, AddLibraryUseCase, EvalRetrievalUseCase, GetMetricsUseCase,
-    ListLibrariesUseCase, ManageTrustUseCase, ReadDocumentUseCase, SearchUseCase,
-    SetupEditorUseCase, SyncLibraryUseCase, ValidatePresetsUseCase,
+    AddLibraryManualUseCase, AddLibraryUseCase, CheckOutdatedUseCase, EvalRetrievalUseCase,
+    GetMetricsUseCase, ListLibrariesUseCase, ManageTrustUseCase, ReadDocumentUseCase,
+    SearchUseCase, SetupEditorUseCase, SyncLibraryUseCase, ValidatePresetsUseCase,
 };

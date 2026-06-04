@@ -64,7 +64,7 @@ fn migrations_create_current_schema_objects() {
         .conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
 
     for table in [
         "libraries",
@@ -217,7 +217,7 @@ fn v002_then_v003_upgrade_preserves_existing_metrics_rows() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
 }
 
 #[test]
@@ -259,7 +259,7 @@ fn v003_upgrade_backfills_library_display_name() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
 }
 
 #[test]
@@ -306,7 +306,7 @@ fn v006_adds_library_description_and_keywords_with_defaults() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
 }
 
 #[test]
@@ -392,7 +392,7 @@ fn v007_upgrade_backfills_function_signatures_into_fts() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
 }
 
 #[test]

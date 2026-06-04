@@ -305,6 +305,29 @@ enum Command {
         #[arg(long)]
         grid_search: bool,
 
+        /// Auto-generate the question set from the indexed corpus instead of a
+        /// YAML file, so eval works for any indexed library without a fixture.
+        #[arg(long)]
+        auto: bool,
+
+        /// Output format.
+        #[arg(long, value_name = "FMT", default_value = "text",
+              value_parser = ["text", "json"])]
+        format: String,
+    },
+
+    /// Check each library's indexed commit against the remote HEAD and record
+    /// how many commits behind it is, without re-indexing. Network-bound.
+    ///
+    /// Exit codes:
+    ///   0  success
+    ///   1  library not found
+    ///   4  offline mode active (POLYDOCS_OFFLINE=1)
+    ///   5  network / git / DB error
+    Outdated {
+        /// Restrict the check to a single library (omit for all indexed libraries).
+        library: Option<String>,
+
         /// Output format.
         #[arg(long, value_name = "FMT", default_value = "text",
               value_parser = ["text", "json"])]
@@ -541,6 +564,7 @@ async fn dispatch(cli: Cli) -> i32 {
             library,
             questions,
             grid_search,
+            auto,
             format,
         } => {
             let format = if global_json {
@@ -548,7 +572,16 @@ async fn dispatch(cli: Cli) -> i32 {
             } else {
                 format
             };
-            run_eval(library, questions, grid_search, format).await
+            run_eval(library, questions, grid_search, auto, format).await
+        }
+
+        Command::Outdated { library, format } => {
+            let format = if global_json {
+                "json".to_string()
+            } else {
+                format
+            };
+            run_outdated(library, format).await
         }
 
         Command::Trust { action } => run_trust(action).await,
@@ -803,7 +836,7 @@ async fn run_list(infra: &Infrastructure, format: String) -> i32 {
             for library in &output.libraries {
                 println!(
                     r#"polydocs_library_chunks_total{{library="{}"}} {}"#,
-                    library.name, library.chunk_count
+                    library.name, library.total_chunks
                 );
             }
         }
@@ -828,7 +861,7 @@ async fn run_list(infra: &Infrastructure, format: String) -> i32 {
                         "{:<20} {:<8} {:<8} {:<22} {:<16} {:<10}",
                         library.name,
                         library.version.as_deref().unwrap_or("—"),
-                        library.chunk_count,
+                        library.total_chunks,
                         last_indexed,
                         library.commits_behind,
                         staleness,
@@ -1126,6 +1159,7 @@ async fn run_eval(
     library: Option<String>,
     questions: std::path::PathBuf,
     grid_search: bool,
+    auto: bool,
     format: String,
 ) -> i32 {
     // Build infrastructure. Eval is read-only (no write / transaction needed).
@@ -1139,7 +1173,11 @@ async fn run_eval(
 
     // Resolve the questions path: use the CLI default only when the file exists,
     // otherwise fall back to the built-in dataset (None → use_case uses builtin).
-    let questions_path = if questions.exists() {
+    let questions_path = if auto {
+        // --auto synthesizes the question set from the indexed corpus; the
+        // questions file path is irrelevant in this mode.
+        None
+    } else if questions.exists() {
         Some(questions.clone())
     } else if questions == std::path::PathBuf::from("tests/fixtures/eval/questions.yaml") {
         // Default path not found on disk → fall back to built-in dataset.
@@ -1155,6 +1193,7 @@ async fn run_eval(
         library_name: library.clone(),
         questions_path,
         grid_search,
+        auto,
         format: None,
     };
 
@@ -1286,6 +1325,68 @@ async fn run_eval(
     } else {
         1
     }
+}
+
+async fn run_outdated(library: Option<String>, format: String) -> i32 {
+    let infra = match Infrastructure::build(None) {
+        Ok(infra) => infra,
+        Err(error) => {
+            report_database_init_failure(None, &*error);
+            return 5;
+        }
+    };
+
+    let use_case = infra.build_check_outdated_use_case();
+    let input = polydocs_use_case::dto::CheckOutdatedInput {
+        library_name: library,
+    };
+
+    let output = match use_case.execute(input).await {
+        Ok(output) => output,
+        Err(polydocs_use_case::error::CheckOutdatedUseCaseError::LibraryNotFound { name }) => {
+            eprintln!("error: library not found: {name}");
+            return 1;
+        }
+        Err(polydocs_use_case::error::CheckOutdatedUseCaseError::OfflineModeActive) => {
+            eprintln!(
+                "error: offline mode active (POLYDOCS_OFFLINE=1); 'outdated' requires network access"
+            );
+            return 4;
+        }
+        Err(error) => {
+            eprintln!("error: outdated check failed: {error}");
+            return 5;
+        }
+    };
+
+    match format.as_str() {
+        "json" => match serde_json::to_string(&output) {
+            Ok(json) => println!("{json}"),
+            Err(error) => {
+                eprintln!("error: failed to serialize output: {error}");
+                return 5;
+            }
+        },
+        _ => {
+            for library in &output.libraries {
+                if !library.checked {
+                    println!(
+                        "{}: not synced yet — run 'polydocs sync {}' first",
+                        library.library, library.library
+                    );
+                } else if library.is_latest {
+                    println!("{}: up to date", library.library);
+                } else {
+                    println!(
+                        "{}: {} commits behind — run 'polydocs sync {}' to update",
+                        library.library, library.commits_behind, library.library
+                    );
+                }
+            }
+        }
+    }
+
+    0
 }
 
 async fn run_trust(action: TrustAction) -> i32 {
@@ -1994,6 +2095,35 @@ mod tests {
             "unexpected: {:?}",
             cli.command
         );
+    }
+
+    #[test]
+    fn eval_auto_flag_parses() {
+        let cli = Cli::try_parse_from(["polydocs", "eval", "--auto", "tokio"])
+            .expect("eval --auto parses");
+        assert!(
+            matches!(
+                &cli.command,
+                Command::Eval { library: Some(lib), auto: true, .. }
+                if lib == "tokio"
+            ),
+            "unexpected: {:?}",
+            cli.command
+        );
+    }
+
+    // --- outdated -------------------------------------------------------------
+
+    #[test]
+    fn outdated_parses_with_and_without_library() {
+        let all = Cli::try_parse_from(["polydocs", "outdated"]).expect("outdated parses");
+        assert!(matches!(
+            &all.command,
+            Command::Outdated { library: None, .. }
+        ));
+        let one = Cli::try_parse_from(["polydocs", "outdated", "tokio"])
+            .expect("outdated with library parses");
+        assert!(matches!(&one.command, Command::Outdated { library: Some(l), .. } if l == "tokio"));
     }
 
     // --- trust ----------------------------------------------------------------

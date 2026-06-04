@@ -123,6 +123,37 @@ pub struct LibrarySyncResult {
 }
 
 // ─────────────────────────────────────────────
+// CheckOutdatedUseCase (`polydocs outdated` — remote freshness check)
+// ─────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct CheckOutdatedInput {
+    /// Target library name. When `None`, all indexed libraries are checked.
+    pub library_name: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckOutdatedOutput {
+    pub libraries: Vec<LibraryFreshnessResult>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct LibraryFreshnessResult {
+    pub library: String,
+    /// `false` when the library has never been synced (nothing to compare
+    /// against); the other fields are defaults and no remote call was made.
+    pub checked: bool,
+    /// `true` when the indexed `last_synced_sha` equals the observed origin HEAD.
+    pub is_latest: bool,
+    /// Number of `docs_path`-touching commits the index is behind origin HEAD.
+    pub commits_behind: u64,
+    /// Origin HEAD SHA observed during this check, or `None` when not checked.
+    pub origin_head_sha: Option<String>,
+    /// The indexed SHA the check compared against, or `None` when never synced.
+    pub last_synced_sha: Option<String>,
+}
+
+// ─────────────────────────────────────────────
 // DD-104: ListLibrariesUseCase (UC-004 / UC-010)
 // ─────────────────────────────────────────────
 
@@ -147,7 +178,11 @@ pub struct ListLibrariesOutput {
 pub struct LibrarySummaryItem {
     pub name: String,
     pub version: Option<String>,
-    pub chunk_count: u64,
+    /// Total number of indexed document chunks in this library. Named
+    /// `total_chunks` so the CLI `list --format json` output and the MCP
+    /// `list_libraries` tool agree (api-spec §3.4 mandates `total_chunks`).
+    /// Distinct from the read tool's per-file `chunk_count`.
+    pub total_chunks: u64,
     /// ISO 8601 timestamp of last index run, or `None` if never synced.
     pub last_indexed: Option<String>,
     /// Number of commits the local index is behind the remote HEAD.
@@ -265,6 +300,11 @@ pub struct EvalRetrievalInput {
     pub library_name: Option<String>,
     pub questions_path: Option<std::path::PathBuf>,
     pub grid_search: bool,
+    /// When `true`, ignore `questions_path` and synthesize the question set from
+    /// the indexed corpus of the targeted (or all) libraries, so the harness
+    /// generalizes to any indexed library without a hand-authored fixture.
+    #[serde(default)]
+    pub auto: bool,
     pub format: Option<OutputFormatDto>,
 }
 

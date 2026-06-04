@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 
 use crate::{
     BlameEntry, CommitSha, DocsPath, Document, DocumentIdentifier, Embedding, Library,
@@ -88,6 +89,17 @@ pub trait DocStore: Send + Sync {
 
     async fn upsert_library(&self, library: &Library) -> Result<(), DocStoreError>;
 
+    /// Persists a remote freshness check (`commits_behind` / `origin_head_sha` /
+    /// `checked_at`) without touching `last_synced_sha` or re-indexing, so the
+    /// read paths surface honest `is_latest` while staying offline.
+    async fn update_library_freshness(
+        &self,
+        identifier: &LibraryIdentifier,
+        commits_behind: u64,
+        origin_head_sha: &CommitSha,
+        checked_at: DateTime<Utc>,
+    ) -> Result<(), DocStoreError>;
+
     async fn list_libraries(&self) -> Result<Vec<Library>, DocStoreError>;
 
     /// Returns up to `n` indexed library identifiers whose names are the
@@ -144,10 +156,6 @@ pub trait DocStore: Send + Sync {
     ///
     /// Each path appears at most once regardless of how many chunk_index rows
     /// it has. Returns an empty `Vec` when the library has no indexed documents.
-    ///
-    /// Used by force-mode sync to compute deleted-file sets: files that are in
-    /// the DB but no longer present on the filesystem are treated as deleted
-    /// and their chunks are removed.
     async fn list_document_paths_by_library(
         &self,
         library: &LibraryIdentifier,

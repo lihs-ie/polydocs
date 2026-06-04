@@ -3,9 +3,9 @@ use std::sync::Once;
 
 use chrono::Utc;
 use polydocs_domain::{
-    DocStore, DocStoreError, Embedder, HybridSearchError, HybridSearchService, LibraryIdentifier,
-    RrfParameters, ScoredDocument, SearchMode, StalenessBand, StalenessCalculator,
-    StalenessThresholds, VectorStore,
+    DocStore, DocStoreError, Embedder, HybridSearchError, HybridSearchService, Library,
+    LibraryIdentifier, RrfParameters, ScoredDocument, SearchMode, StalenessBand,
+    StalenessCalculator, StalenessThresholds, VectorStore,
 };
 
 use crate::dto::{SearchInput, SearchModeDto, SearchOutput, SearchResultItem};
@@ -127,18 +127,40 @@ where
 
         let now = Utc::now();
 
+        // Load each result's library once so staleness reflects the honest
+        // origin comparison persisted by `polydocs outdated`. This is a local
+        // DB read (never a network call), so the search path stays offline. A
+        // lookup failure soft-degrades that result to "freshness unknown".
+        let mut library_cache: std::collections::HashMap<String, Option<Library>> =
+            std::collections::HashMap::new();
+        for document in &documents {
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                library_cache.entry(document.library.as_str().to_string())
+            {
+                let library = self
+                    .doc_store
+                    .get_library(&document.library)
+                    .await
+                    .map_err(SearchUseCaseError::Store)?;
+                slot.insert(library);
+            }
+        }
+
         // Build output items — zip preserves ranking order from HybridSearchService.
         let results: Vec<SearchResultItem> = documents
             .into_iter()
             .zip(scored_documents)
             .map(|(document, scored)| {
+                let library = library_cache
+                    .get(document.library.as_str())
+                    .and_then(|entry| entry.as_ref());
                 let staleness_info = StalenessCalculator::calculate(
                     &document,
                     now,
                     &self.default_thresholds,
-                    None, // library_last_synced_sha: not available at this layer
-                    None, // origin_head_sha: same
-                    0,    // commits_behind_count: same
+                    library.and_then(|l| l.last_synced_sha.as_ref()),
+                    library.and_then(|l| l.origin_head_sha.as_ref()),
+                    library.map_or(0, |l| l.commits_behind),
                 );
                 build_result_item(document, staleness_info, scored.score)
             })
@@ -524,6 +546,7 @@ mod integration_tests {
         let embedding = Embedding::new(vec![0.0; 384]).unwrap();
 
         let mut doc_store = MockDocStore::new();
+        doc_store.expect_get_library().returning(|_| Ok(None));
         doc_store
             .expect_fts5_search()
             .withf(|_, _, limit| *limit == 40)
@@ -564,6 +587,7 @@ mod integration_tests {
         let doc_id_clone = doc_id;
 
         let mut doc_store = MockDocStore::new();
+        doc_store.expect_get_library().returning(|_| Ok(None));
         // First call → syntax error; second call → success.
         doc_store.expect_fts5_search().times(2).returning({
             let mut count = 0usize;
@@ -612,6 +636,7 @@ mod integration_tests {
         let doc = make_document(doc_id, "clap");
 
         let mut doc_store = MockDocStore::new();
+        doc_store.expect_get_library().returning(|_| Ok(None));
         doc_store
             .expect_fts5_search()
             .returning(move |_, _, _| Ok(vec![(doc_id, 0.5)]));
@@ -646,6 +671,7 @@ mod integration_tests {
         let doc = make_document(doc_id, "clap");
 
         let mut doc_store = MockDocStore::new();
+        doc_store.expect_get_library().returning(|_| Ok(None));
         doc_store
             .expect_fts5_search()
             .returning(move |_, _, _| Ok(vec![(doc_id, 0.5)]));
@@ -686,6 +712,7 @@ mod integration_tests {
         let embedding = Embedding::new(vec![0.1; 384]).unwrap();
 
         let mut doc_store = MockDocStore::new();
+        doc_store.expect_get_library().returning(|_| Ok(None));
         doc_store
             .expect_fts5_search()
             .returning(move |_, _, _| Ok(vec![(doc_id, 0.6)]));

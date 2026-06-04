@@ -94,6 +94,16 @@ impl DocStore for FakeDocStore {
         Ok(())
     }
 
+    async fn update_library_freshness(
+        &self,
+        _: &LibraryIdentifier,
+        _: u64,
+        _: &CommitSha,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), DocStoreError> {
+        Ok(())
+    }
+
     async fn list_libraries(&self) -> Result<Vec<Library>, DocStoreError> {
         Ok(Vec::new())
     }

@@ -21,9 +21,9 @@ use polydocs_infrastructure::{
     parsers::DefaultParserRegistry,
 };
 use polydocs_use_case::{
-    AddLibraryManualUseCase, AddLibraryUseCase, EvalRetrievalUseCase, GetMetricsUseCase,
-    ListLibrariesUseCase, ReadDocumentUseCase, SearchUseCase, SyncLibraryUseCase,
-    YamlPresetRegistry,
+    AddLibraryManualUseCase, AddLibraryUseCase, CheckOutdatedUseCase, EvalRetrievalUseCase,
+    GetMetricsUseCase, ListLibrariesUseCase, ReadDocumentUseCase, SearchUseCase,
+    SyncLibraryUseCase, YamlPresetRegistry,
     dto::{ListLibrariesInput, ReadDocumentInput, SearchInput, SearchModeDto},
     error::{ListLibrariesUseCaseError, ReadDocumentUseCaseError, SearchUseCaseError},
 };
@@ -355,6 +355,20 @@ impl Infrastructure {
         )
     }
 
+    /// Construct `CheckOutdatedUseCase` for the `polydocs outdated` command.
+    /// Reuses the shared cloner / git client / doc store; no embedder or unit
+    /// of work is needed because the remote check never re-indexes.
+    pub fn build_check_outdated_use_case(
+        &self,
+    ) -> CheckOutdatedUseCase<Git2Cloner, Git2GitClient, SqliteDocStore> {
+        CheckOutdatedUseCase::new(
+            Arc::clone(&self.cloner),
+            Arc::clone(&self.git_client),
+            Arc::clone(&self.doc_store),
+            self.clone_root.clone(),
+        )
+    }
+
     /// Construct `SyncLibraryUseCase`.
     pub async fn build_sync_library_use_case(
         &self,
@@ -538,7 +552,7 @@ impl McpBackend for RealMcpBackend {
                     "description": library.description,
                     "keywords": library.keywords,
                     "last_indexed": library.last_indexed,
-                    "total_chunks": library.chunk_count,
+                    "total_chunks": library.total_chunks,
                     "oldest_age_days": library.oldest_age_days,
                     "commits_behind": library.commits_behind,
                     "staleness_band": library.staleness_band,

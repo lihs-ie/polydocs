@@ -1,5 +1,6 @@
 use polydocs_domain::port::{
-    ClonerError, DocStoreError, ParserError, PresetError, UnitOfWorkError, WriterError,
+    ClonerError, DocStoreError, GitClientError, ParserError, PresetError, UnitOfWorkError,
+    WriterError,
 };
 use polydocs_domain::service::HybridSearchError;
 
@@ -155,8 +156,31 @@ pub enum EvalRetrievalUseCaseError {
     #[error("search failed: {0}")]
     Search(#[from] SearchUseCaseError),
 
+    #[error("db error: {0}")]
+    Store(#[from] DocStoreError),
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// `polydocs outdated` — remote freshness check (compares origin HEAD against
+/// the indexed `last_synced_sha`). Network-bound; refuses to run offline.
+#[derive(Debug, thiserror::Error)]
+pub enum CheckOutdatedUseCaseError {
+    #[error("library not found: {name}")]
+    LibraryNotFound { name: String },
+
+    #[error("offline mode: checking remote freshness requires network access")]
+    OfflineModeActive,
+
+    #[error("network error: {0}")]
+    Network(#[from] ClonerError),
+
+    #[error("git error: {0}")]
+    Git(#[from] GitClientError),
+
+    #[error("store error: {0}")]
+    Store(#[from] DocStoreError),
 }
 
 /// DD-110 ManageTrustUseCase (UC-003 / REQ-011).

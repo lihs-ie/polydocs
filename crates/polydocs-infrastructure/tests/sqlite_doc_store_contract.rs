@@ -510,3 +510,38 @@ async fn get_document_by_coords_resolves_existing_and_misses() {
         None
     );
 }
+
+#[tokio::test]
+async fn update_library_freshness_persists_and_round_trips() {
+    let (_dir, store) = store();
+    let identifier = LibraryIdentifier::new("nextjs").unwrap();
+
+    let mut nextjs = library("nextjs");
+    // Pin the synced sha to a known value so we can assert the freshness update
+    // leaves last_synced_sha untouched.
+    nextjs.update_synced_sha(CommitSha::new("abcdef1").unwrap(), Utc::now());
+    store.upsert_library(&nextjs).await.unwrap();
+
+    store
+        .update_library_freshness(
+            &identifier,
+            5,
+            &CommitSha::new("fedcba2").unwrap(),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+
+    let loaded = store.get_library(&identifier).await.unwrap().unwrap();
+    assert_eq!(loaded.commits_behind, 5);
+    assert_eq!(
+        loaded.origin_head_sha,
+        Some(CommitSha::new("fedcba2").unwrap())
+    );
+    assert!(loaded.checked_at.is_some());
+    // The remote freshness check must not rewrite the indexed (synced) commit.
+    assert_eq!(
+        loaded.last_synced_sha,
+        Some(CommitSha::new("abcdef1").unwrap())
+    );
+}

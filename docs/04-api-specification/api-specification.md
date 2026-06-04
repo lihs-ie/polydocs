@@ -173,6 +173,8 @@ sequenceDiagram
 }
 ```
 
+> `is_latest` / `commits_behind` は `polydocs outdated` の remote チェック (および sync 後) によって更新される。remote チェックを一度も実行していない間は `commits_behind = 0` / `is_latest = 最終 sync 時点で latest` を返す (これらの read 系経路は network に触れない)。
+
 #### 呼び出し例
 
 ```json
@@ -500,6 +502,21 @@ library=fastapi top1=0.94  top3=0.98  top10=1.00  p95=92ms
 | `auth status` | token 存在確認と有効期限を表示 |
 
 終了コード: 0=成功 / 64=empty token (CLI validation error) / 5=keychain・IO error
+
+---
+
+### 4.14 API-022: outdated
+
+**目的**: REQ-003 各 library の indexed commit を remote HEAD と比較し、何 commit 遅れているか (`commits_behind` / `origin_head_sha`) を記録する。re-index は行わない (鮮度チェック専用)
+
+| 引数/フラグ | 型 | Required | デフォルト | 説明 |
+|---|---|---|---|---|
+| `[library]` | string | no | — | 対象 library (省略時は全件) |
+| `--format <FMT>` | string | no | `text` | `text / json` |
+
+各 library の indexed commit を remote HEAD と突き合わせ、`commits_behind` / `origin_head_sha` を更新する (re-index なし)。network-bound であり、`POLYDOCS_OFFLINE=1` のもとでは失敗する。
+
+終了コード: 0=成功 / 1=library not found / 4=offline mode active / 5=network・Git・DB error
 
 ---
 

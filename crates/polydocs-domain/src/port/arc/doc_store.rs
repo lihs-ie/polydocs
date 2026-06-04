@@ -66,6 +66,18 @@ where
         self.as_ref().upsert_library(library).await
     }
 
+    async fn update_library_freshness(
+        &self,
+        identifier: &LibraryIdentifier,
+        commits_behind: u64,
+        origin_head_sha: &CommitSha,
+        checked_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), DocStoreError> {
+        self.as_ref()
+            .update_library_freshness(identifier, commits_behind, origin_head_sha, checked_at)
+            .await
+    }
+
     async fn list_libraries(&self) -> Result<Vec<Library>, DocStoreError> {
         self.as_ref().list_libraries().await
     }

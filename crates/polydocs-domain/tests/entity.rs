@@ -39,13 +39,20 @@ fn library_new_sets_sync_defaults_and_update_replaces_them() {
     assert_eq!(library.branch, "main");
     assert_eq!(library.last_synced_sha, None);
     assert_eq!(library.last_synced_at, None);
+    assert_eq!(library.origin_head_sha, None);
+    assert_eq!(library.commits_behind, 0);
+    assert_eq!(library.checked_at, None);
     assert_eq!(library.staleness_thresholds, StalenessThresholds::default());
 
     let first_sha = CommitSha::new("abcdef1").unwrap();
     let first_synced_at = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
     library.update_synced_sha(first_sha.clone(), first_synced_at);
-    assert_eq!(library.last_synced_sha, Some(first_sha));
+    assert_eq!(library.last_synced_sha, Some(first_sha.clone()));
     assert_eq!(library.last_synced_at, Some(first_synced_at));
+    // update_synced_sha records the library as current as of the sync.
+    assert_eq!(library.origin_head_sha, Some(first_sha.clone()));
+    assert_eq!(library.commits_behind, 0);
+    assert_eq!(library.checked_at, Some(first_synced_at));
 
     let second_sha = CommitSha::new("1234567").unwrap();
     let second_synced_at = Utc.with_ymd_and_hms(2026, 2, 3, 4, 5, 6).unwrap();

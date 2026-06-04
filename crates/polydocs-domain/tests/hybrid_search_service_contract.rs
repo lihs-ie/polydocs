@@ -65,6 +65,16 @@ impl DocStore for FakeDocStore {
         unimplemented!()
     }
 
+    async fn update_library_freshness(
+        &self,
+        _: &LibraryIdentifier,
+        _: u64,
+        _: &CommitSha,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), DocStoreError> {
+        unimplemented!()
+    }
+
     async fn list_libraries(&self) -> Result<Vec<Library>, DocStoreError> {
         unimplemented!()
     }

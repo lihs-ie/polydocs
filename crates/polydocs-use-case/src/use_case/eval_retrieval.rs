@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use polydocs_domain::{DocStore, Embedder, RrfParameters, StalenessThresholds, VectorStore};
+use polydocs_domain::{
+    DocStore, Embedder, LibraryIdentifier, RrfParameters, StalenessThresholds, VectorStore,
+};
 use serde::Deserialize;
 
 use crate::dto::SearchInput;
@@ -86,6 +88,16 @@ const GRID_ALPHA: [f64; 3] = [0.5, 1.0, 2.0];
 const GRID_BETA: [f64; 3] = [0.5, 1.0, 2.0];
 const GRID_K: [f64; 3] = [30.0, 60.0, 120.0];
 
+// ── Synthetic eval constants ─────────────────────────────────────────────────
+
+/// Number of files sampled per library when synthesizing eval questions
+/// (`--auto`). Bounded so an all-library auto-eval stays fast and reproducible.
+const SYNTHETIC_EVAL_SAMPLE_LIMIT: usize = 10;
+
+/// Minimum length (in characters) for a document title to be used verbatim as a
+/// synthetic query; shorter/blank titles fall back to a path-derived query.
+const SYNTHETIC_MIN_QUERY_LEN: usize = 3;
+
 // ── EvalRetrievalUseCase ─────────────────────────────────────────────────────
 
 /// DD-109: EvalRetrievalUseCase (UC-007 / UC-009).
@@ -162,8 +174,14 @@ where
         &self,
         input: EvalRetrievalInput,
     ) -> Result<EvalRetrievalOutput, EvalRetrievalUseCaseError> {
-        // Load questions from the YAML file or use the built-in dataset.
-        let all_questions = load_questions(input.questions_path.as_deref())?;
+        // Synthesize the question set from the indexed corpus (`--auto`), or
+        // load it from the YAML file / use the built-in dataset.
+        let all_questions = if input.auto {
+            self.generate_synthetic_questions(input.library_name.as_deref())
+                .await?
+        } else {
+            load_questions(input.questions_path.as_deref())?
+        };
 
         // Filter to the requested library when specified.
         let questions: Vec<EvalQuestion> = if let Some(ref library) = input.library_name {
@@ -245,6 +263,86 @@ where
             per_library,
             v1_goal_achieved,
         })
+    }
+
+    // ── Synthetic question generation (`--auto`) ──────────────────────────────
+
+    /// Synthesizes eval questions from the indexed corpus so the harness
+    /// generalizes to ANY indexed library without a hand-authored YAML fixture.
+    ///
+    /// For each target library (the one named in `target_library`, or every
+    /// indexed library when `None`) it samples up to
+    /// [`SYNTHETIC_EVAL_SAMPLE_LIMIT`] files in sorted path order, takes the
+    /// first chunk of each, derives the query from the document title (falling
+    /// back to a path-derived query via [`synthetic_query_from`]), and expects
+    /// that document's own path at rank 1. Fully offline and deterministic
+    /// (sorted sampling, no randomness).
+    async fn generate_synthetic_questions(
+        &self,
+        target_library: Option<&str>,
+    ) -> Result<Vec<EvalQuestion>, EvalRetrievalUseCaseError> {
+        let libraries: Vec<LibraryIdentifier> = match target_library {
+            Some(name) => vec![LibraryIdentifier::new(name).map_err(|_| {
+                EvalRetrievalUseCaseError::LibraryNotFound {
+                    name: name.to_string(),
+                }
+            })?],
+            None => self
+                .doc_store
+                .list_libraries()
+                .await?
+                .into_iter()
+                .map(|library| library.identifier)
+                .collect(),
+        };
+
+        let mut questions = Vec::new();
+        for library in &libraries {
+            let mut paths = self
+                .doc_store
+                .list_document_paths_by_library(library)
+                .await?;
+            // Deterministic sampling: sort by path string, then take the first N.
+            paths.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+            paths.truncate(SYNTHETIC_EVAL_SAMPLE_LIMIT);
+
+            // Resolve the first chunk of each sampled file.
+            let mut identifiers = Vec::with_capacity(paths.len());
+            for path in &paths {
+                if let Some(identifier) = self
+                    .doc_store
+                    .get_document_by_coords(library, path, 0)
+                    .await?
+                {
+                    identifiers.push(identifier);
+                }
+            }
+            if identifiers.is_empty() {
+                continue;
+            }
+
+            let documents = self.doc_store.fetch_documents(&identifiers).await?;
+            for document in documents {
+                let path = document.path.as_str().to_string();
+                let query = synthetic_query_from(document.title.as_str(), &path);
+                questions.push(EvalQuestion {
+                    id: Some(format!(
+                        "{}_{}",
+                        library.as_str(),
+                        document.identifier.as_i64()
+                    )),
+                    library: Some(library.as_str().to_string()),
+                    query,
+                    expected_top1_doc: Some(path.clone()),
+                    expected_top3_docs: Some(vec![path]),
+                    expected_library: None,
+                    expected_path: None,
+                    staleness_check: Some(false),
+                });
+            }
+        }
+
+        Ok(questions)
     }
 
     // ── Grid search ─────────────────────────────────────────────────────────
@@ -388,6 +486,40 @@ fn is_hit<'a>(
 
         path_matches && library_matches
     })
+}
+
+// ── Synthetic query derivation ──────────────────────────────────────────────
+
+/// Derives a retrieval query for a synthetic eval question from a document's
+/// title, falling back to a path-derived query when the title is blank or too
+/// short to be a meaningful query.
+fn synthetic_query_from(title: &str, path: &str) -> String {
+    let title = title.trim();
+    if title.chars().count() >= SYNTHETIC_MIN_QUERY_LEN {
+        return title.to_string();
+    }
+    query_from_path(path)
+}
+
+/// Turns a document path into a keyword query by taking the file stem and
+/// splitting it on `-`, `_`, `.`, and whitespace (e.g.
+/// `app/.../server-components.md` → `server components`). Falls back to the
+/// basename when the stem yields no tokens.
+fn query_from_path(path: &str) -> String {
+    let basename = path.rsplit('/').next().unwrap_or(path);
+    let stem = basename
+        .rsplit_once('.')
+        .map_or(basename, |(stem, _ext)| stem);
+    let query = stem
+        .split(['-', '_', '.', ' '])
+        .filter(|token| !token.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if query.is_empty() {
+        basename.to_string()
+    } else {
+        query
+    }
 }
 
 // ── Per-library result aggregation ──────────────────────────────────────────
@@ -594,5 +726,131 @@ mod tests {
     fn grid_search_constants_have_27_combinations() {
         let count = GRID_ALPHA.len() * GRID_BETA.len() * GRID_K.len();
         assert_eq!(count, 27, "grid search must have exactly 27 combinations");
+    }
+
+    // ── Synthetic query derivation ─────────────────────────────────────────
+
+    #[test]
+    fn synthetic_query_prefers_a_usable_title() {
+        assert_eq!(
+            synthetic_query_from("Server Components", "app/rendering/server-components.md"),
+            "Server Components"
+        );
+    }
+
+    #[test]
+    fn synthetic_query_falls_back_to_path_when_title_is_blank_or_short() {
+        assert_eq!(
+            synthetic_query_from("   ", "app/rendering/server-components.md"),
+            "server components"
+        );
+        assert_eq!(synthetic_query_from("", "install/lockfile.mdx"), "lockfile");
+        // A too-short title also falls back to the path-derived query.
+        assert_eq!(
+            synthetic_query_from("v2", "guide/getting_started.md"),
+            "getting started"
+        );
+    }
+}
+
+#[cfg(test)]
+mod synthetic_questions_tests {
+    use std::sync::Arc;
+
+    use chrono::Utc;
+    use polydocs_domain::{
+        ChunkContent, DocsPath, Document, DocumentIdentifier, FunctionSignature, LibraryIdentifier,
+        Title, Url,
+        port::{MockDocStore, MockEmbedder, MockVectorStore},
+    };
+
+    use super::*;
+
+    fn make_document(id: i64, path: &str, title: &str) -> Document {
+        Document::new(
+            DocumentIdentifier::from(id),
+            LibraryIdentifier::new("tokio").unwrap(),
+            DocsPath::new(path).unwrap(),
+            0,
+            Title::new(title).unwrap(),
+            ChunkContent::new("body").unwrap(),
+            Url::new("https://example.com/docs").unwrap(),
+            1,
+            10,
+            Utc::now(),
+            vec![FunctionSignature::new("fn foo()").unwrap()],
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn generate_synthetic_questions_samples_corpus_deterministically() {
+        let mut doc_store = MockDocStore::new();
+        // Returned out of order to prove the use case sorts before sampling.
+        doc_store
+            .expect_list_document_paths_by_library()
+            .returning(|_| {
+                Ok(vec![
+                    DocsPath::new("docs/b.md").unwrap(),
+                    DocsPath::new("docs/a.md").unwrap(),
+                ])
+            });
+        doc_store
+            .expect_get_document_by_coords()
+            .returning(|_, path, chunk_index| {
+                assert_eq!(chunk_index, 0, "synthetic eval samples the first chunk");
+                let id = if path.as_str() == "docs/a.md" { 1 } else { 2 };
+                Ok(Some(DocumentIdentifier::from(id)))
+            });
+        doc_store.expect_fetch_documents().returning(|identifiers| {
+            Ok(identifiers
+                .iter()
+                .map(|identifier| {
+                    let id = identifier.as_i64();
+                    let (path, title) = if id == 1 {
+                        ("docs/a.md", "Alpha Guide")
+                    } else {
+                        ("docs/b.md", "Beta Guide")
+                    };
+                    make_document(id, path, title)
+                })
+                .collect())
+        });
+
+        let use_case = EvalRetrievalUseCase::new(
+            Arc::new(doc_store),
+            Arc::new(MockVectorStore::new()),
+            Arc::new(MockEmbedder::new()),
+        );
+
+        let questions = use_case
+            .generate_synthetic_questions(Some("tokio"))
+            .await
+            .expect("synthetic questions");
+
+        assert_eq!(questions.len(), 2);
+        // Sorted by path → a.md is sampled first.
+        assert_eq!(questions[0].library_name(), Some("tokio"));
+        assert_eq!(questions[0].top1_path(), Some("docs/a.md"));
+        assert_eq!(questions[0].query, "Alpha Guide");
+        assert_eq!(questions[1].top1_path(), Some("docs/b.md"));
+        assert_eq!(questions[1].query, "Beta Guide");
+    }
+
+    #[tokio::test]
+    async fn generate_synthetic_questions_rejects_unknown_library_name() {
+        let doc_store = MockDocStore::new();
+        let use_case = EvalRetrievalUseCase::new(
+            Arc::new(doc_store),
+            Arc::new(MockVectorStore::new()),
+            Arc::new(MockEmbedder::new()),
+        );
+        let result = use_case
+            .generate_synthetic_questions(Some("Invalid Name!!"))
+            .await;
+        assert!(matches!(
+            result,
+            Err(EvalRetrievalUseCaseError::LibraryNotFound { .. })
+        ));
     }
 }

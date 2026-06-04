@@ -11,3 +11,4 @@ pub const V006_LIBRARY_DESCRIPTION_KEYWORDS: &str =
     include_str!("migrations/V006__library_description_keywords.sql");
 pub const V007_DOCUMENTS_FTS_FUNCTION_SIGNATURES: &str =
     include_str!("migrations/V007__documents_fts_function_signatures.sql");
+pub const V008_LIBRARY_STALENESS: &str = include_str!("migrations/V008__library_staleness.sql");
