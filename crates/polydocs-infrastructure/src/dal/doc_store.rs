@@ -273,7 +273,8 @@ impl DocStore for SqliteDocStore {
         conn.query_row(
             "SELECT
                 name, display_name, repo, branch, docs_path, base_url, last_synced_sha, last_synced_at,
-                staleness_fresh_days, staleness_recent_days, staleness_stale_days
+                staleness_fresh_days, staleness_recent_days, staleness_stale_days,
+                description, keywords
              FROM libraries
              WHERE name = ?1",
             [identifier.as_str()],
@@ -290,9 +291,10 @@ impl DocStore for SqliteDocStore {
         conn.execute(
             "INSERT INTO libraries (
                 name, display_name, repo, branch, docs_path, base_url, last_synced_sha, last_synced_at,
-                staleness_fresh_days, staleness_recent_days, staleness_stale_days
+                staleness_fresh_days, staleness_recent_days, staleness_stale_days,
+                description, keywords
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(name) DO UPDATE SET
                 display_name = excluded.display_name,
                 repo = excluded.repo,
@@ -303,7 +305,9 @@ impl DocStore for SqliteDocStore {
                 last_synced_at = excluded.last_synced_at,
                 staleness_fresh_days = excluded.staleness_fresh_days,
                 staleness_recent_days = excluded.staleness_recent_days,
-                staleness_stale_days = excluded.staleness_stale_days",
+                staleness_stale_days = excluded.staleness_stale_days,
+                description = excluded.description,
+                keywords = excluded.keywords",
             params![
                 library.identifier.as_str(),
                 library.name.as_str(),
@@ -316,6 +320,8 @@ impl DocStore for SqliteDocStore {
                 i64::from(library.staleness_thresholds.fresh_days),
                 i64::from(library.staleness_thresholds.recent_days),
                 i64::from(library.staleness_thresholds.stale_days),
+                library.description.as_deref(),
+                encode_keywords(&library.keywords)?,
             ],
         )
         .map_err(|err| map_sqlite_error(err, None))?;
@@ -329,7 +335,8 @@ impl DocStore for SqliteDocStore {
             .prepare(
                 "SELECT
                     name, display_name, repo, branch, docs_path, base_url, last_synced_sha, last_synced_at,
-                    staleness_fresh_days, staleness_recent_days, staleness_stale_days
+                    staleness_fresh_days, staleness_recent_days, staleness_stale_days,
+                    description, keywords
                  FROM libraries
                  ORDER BY name",
             )
@@ -584,9 +591,18 @@ const NEAREST_LIBRARY_SIMILARITY_THRESHOLD: f64 = 0.8;
 /// Names that fail `LibraryIdentifier::new` (should not happen for stored rows)
 /// are silently dropped rather than surfaced as an error.
 fn nearest_library_names(candidates: &[String], query: &str, n: usize) -> Vec<LibraryIdentifier> {
+    // Stored identifiers are lowercase kebab-case while callers query in natural
+    // case (e.g. "NextJS"). Case-fold both sides so similarity reflects spelling,
+    // not casing.
+    let query = query.to_lowercase();
     let mut scored: Vec<(f64, &str)> = candidates
         .iter()
-        .map(|candidate| (strsim::jaro_winkler(query, candidate), candidate.as_str()))
+        .map(|candidate| {
+            (
+                strsim::jaro_winkler(&query, &candidate.to_lowercase()),
+                candidate.as_str(),
+            )
+        })
         .filter(|(score, _)| *score >= NEAREST_LIBRARY_SIMILARITY_THRESHOLD)
         .collect();
 
@@ -647,6 +663,8 @@ fn library_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Library,
     let fresh_days = row.get::<_, i64>(8)?;
     let recent_days = row.get::<_, i64>(9)?;
     let stale_days = row.get::<_, i64>(10)?;
+    let description = row.get::<_, Option<String>>(11)?;
+    let keywords = row.get::<_, String>(12)?;
 
     Ok((|| {
         let identifier = LibraryIdentifier::new(identifier).map_err(corruption_from_validation)?;
@@ -658,6 +676,8 @@ fn library_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Library,
             DocsPath::new(docs_path).map_err(corruption_from_validation)?,
             BaseUrl::new(base_url).map_err(corruption_from_validation)?,
         );
+        library.description = description;
+        library.keywords = decode_keywords(&keywords)?;
         library.staleness_thresholds = StalenessThresholds::new(
             u32::try_from(fresh_days).map_err(|_| corruption("invalid fresh threshold"))?,
             u32::try_from(recent_days).map_err(|_| corruption("invalid recent threshold"))?,
@@ -715,6 +735,22 @@ fn decode_function_signatures(
         Some(value) => serde_json::from_str(value).map_err(corruption_from_error),
         None => Ok(vec![]),
     }
+}
+
+/// Encodes library discovery keywords as a JSON array text column.
+///
+/// JSON (rather than a delimited string) is used so that arbitrary keyword
+/// content is preserved unambiguously and the stored order round-trips exactly.
+/// An empty list encodes as `"[]"` to match the column default.
+fn encode_keywords(keywords: &[String]) -> Result<String, DocStoreError> {
+    serde_json::to_string(keywords).map_err(corruption_from_error)
+}
+
+/// Decodes the `libraries.keywords` JSON array text column back into an ordered
+/// keyword list. The column is `NOT NULL DEFAULT '[]'`, so a missing value is
+/// not expected; a malformed value surfaces as a corruption error.
+fn decode_keywords(value: &str) -> Result<Vec<String>, DocStoreError> {
+    serde_json::from_str(value).map_err(corruption_from_error)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -857,5 +893,24 @@ mod nearest_library_tests {
             "react",
             "exact match must rank first"
         );
+    }
+
+    #[test]
+    fn matching_is_case_insensitive() {
+        // Stored library identifiers are lowercase kebab-case, but agents query
+        // in natural case. Both a mixed-case and an all-caps query must surface
+        // the lowercase identifier.
+        let candidates = names(&["nextjs", "react", "tokio"]);
+        for query in ["NextJS", "NEXTJS"] {
+            let suggestions = nearest_library_names(&candidates, query, 3);
+            assert_eq!(
+                suggestions
+                    .iter()
+                    .map(|identifier| identifier.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["nextjs"],
+                "nearest('{query}') must suggest 'nextjs'"
+            );
+        }
     }
 }

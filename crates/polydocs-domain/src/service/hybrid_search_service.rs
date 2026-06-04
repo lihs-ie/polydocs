@@ -5,6 +5,10 @@ use crate::{
     VectorStore, VectorStoreError,
 };
 
+mod warnings;
+
+use warnings::{hybrid_degraded_warning, zero_results_warning};
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RrfParameters {
     pub alpha: f64,
@@ -94,11 +98,21 @@ where
         limit: usize,
         mode: SearchMode,
     ) -> Result<Vec<ScoredDocument>, HybridSearchError> {
-        match mode {
+        let results = match mode {
             SearchMode::Hybrid => self.hybrid(query, library, limit).await,
             SearchMode::Keyword => self.keyword(query, library, limit).await,
             SearchMode::Semantic => self.semantic(query, library, limit).await,
+        }?;
+
+        // A zero-result query is not an error, but it is worth a stderr note so
+        // the operator/agent does not mistake an empty index (or a too-narrow
+        // library filter / over-restrictive query) for a silent failure. Goes
+        // to stderr only — stdout carries the MCP protocol JSON.
+        if results.is_empty() {
+            eprintln!("{}", zero_results_warning(query, library));
         }
+
+        Ok(results)
     }
 
     async fn hybrid(
@@ -122,9 +136,12 @@ where
         let resolved_vector_results = match vector_results {
             Ok(results) => results,
             Err(ref error) => {
-                eprintln!(
-                    "warn: vector store error in hybrid search; degrading to FTS5-only: {error}"
-                );
+                // The semantic branch fails for either of two reasons: the
+                // embedder could not produce a query vector, or the vector
+                // store could not be searched. Report which one actually broke
+                // so the operator knows where to look (model download vs
+                // sqlite-vec); both degrade hybrid search to FTS5-only here.
+                eprintln!("{}", hybrid_degraded_warning(error));
                 vec![]
             }
         };

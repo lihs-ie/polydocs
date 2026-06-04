@@ -183,6 +183,14 @@ pub enum ReadDocumentUseCaseError {
     #[error("document not found: doc_id={doc_id:?}")]
     NotFound { doc_id: Option<i64> },
 
+    #[error("library not found: {name}")]
+    LibraryNotFound {
+        name: String,
+        /// Closest fuzzy-matched indexed library identifiers, best-match first.
+        /// Empty when nothing is similar enough to suggest.
+        suggestions: Vec<String>,
+    },
+
     #[error("db error: {0}")]
     Store(#[from] DocStoreError),
 

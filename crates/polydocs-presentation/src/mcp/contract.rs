@@ -78,7 +78,7 @@ fn read_tool() -> Value {
                 "chunk_index": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Optional chunk index. Prefer this for token-bounded reads."
+                    "description": "Optional chunk index for the (library, path) form. Specify it to return that single chunk (prefer this for token-bounded reads). Omit it to return the WHOLE file: every chunk concatenated in chunk_index order."
                 }
             }
         },
@@ -89,7 +89,7 @@ fn read_tool() -> Value {
 fn list_libraries_tool() -> Value {
     json!({
         "name": TOOL_LIST_LIBRARIES,
-        "description": "List indexed libraries with freshness summaries only.",
+        "description": "List indexed libraries with freshness summaries plus description and keywords for disambiguation.",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -123,7 +123,10 @@ fn read_output_schema() -> Value {
             "library": { "type": "string" },
             "path": { "type": "string" },
             "title": { "type": "string" },
-            "content": { "type": "string" },
+            "content": {
+                "type": "string",
+                "description": "Document body with a staleness header prepended. For a single chunk (chunk_index given, or a doc_id) this is that chunk's text; with chunk_index omitted in the (library, path) form it is the whole file's chunks concatenated in chunk_index order."
+            },
             "url": { "type": "string", "format": "uri" },
             "last_updated": { "type": "string" },
             "age_days": { "type": "integer", "minimum": 0 },
@@ -155,6 +158,11 @@ fn list_libraries_output_schema() -> Value {
                     "properties": {
                         "name": { "type": "string" },
                         "version": { "type": ["string", "null"] },
+                        "description": { "type": ["string", "null"] },
+                        "keywords": {
+                            "type": "array",
+                            "items": { "type": "string" }
+                        },
                         "last_indexed": { "type": ["string", "null"] },
                         "total_chunks": { "type": "integer", "minimum": 0 },
                         "oldest_age_days": { "type": ["integer", "null"], "minimum": 0 },

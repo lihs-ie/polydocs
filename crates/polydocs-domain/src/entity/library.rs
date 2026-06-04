@@ -13,6 +13,13 @@ pub struct Library {
     pub last_synced_sha: Option<CommitSha>,
     pub last_synced_at: Option<DateTime<Utc>>,
     pub staleness_thresholds: StalenessThresholds,
+    /// One-line human-readable summary of the library, used by agents to
+    /// disambiguate between libraries. Populated from the preset when the
+    /// library is added; `None` when no preset description was supplied.
+    pub description: Option<String>,
+    /// Free-form search keywords aiding library discovery, surfaced to agents
+    /// alongside `description`. Populated from the preset; order is preserved.
+    pub keywords: Vec<String>,
 }
 
 impl Library {
@@ -34,6 +41,8 @@ impl Library {
             last_synced_sha: None,
             last_synced_at: None,
             staleness_thresholds: StalenessThresholds::default(),
+            description: None,
+            keywords: Vec::new(),
         }
     }
 

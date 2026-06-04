@@ -64,7 +64,7 @@ fn migrations_create_current_schema_objects() {
         .conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 5);
+    assert_eq!(version, 7);
 
     for table in [
         "libraries",
@@ -217,7 +217,7 @@ fn v002_then_v003_upgrade_preserves_existing_metrics_rows() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 5);
+    assert_eq!(version, 7);
 }
 
 #[test]
@@ -259,7 +259,140 @@ fn v003_upgrade_backfills_library_display_name() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user_version");
-    assert_eq!(version, 5);
+    assert_eq!(version, 7);
+}
+
+#[test]
+fn v006_adds_library_description_and_keywords_with_defaults() {
+    // Findings #11/#19: the V006 forward migration must add a nullable
+    // `description` column and a `keywords` JSON-array text column defaulting to
+    // the empty array, without disturbing pre-existing library rows.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("polydocs.db");
+    {
+        // Raw connection bypasses open_connection; register vec0 ourselves so
+        // V001_INIT's documents_vec virtual table compiles under nextest isolation.
+        install_sqlite_vec_auto_extension();
+        let conn = Connection::open(&db_path).expect("v001 connection");
+        conn.execute_batch(V001_INIT).expect("v001 schema");
+        conn.execute_batch(
+            polydocs_infrastructure::dal::migrations::V002_METRICS_EVENT_TYPE_EXPAND,
+        )
+        .expect("v002 schema");
+        conn.execute_batch(polydocs_infrastructure::dal::migrations::V003_LIBRARY_DISPLAY_NAME)
+            .expect("v003 schema");
+        conn.pragma_update(None, "user_version", 3)
+            .expect("v003 version");
+        conn.execute(
+            "INSERT INTO libraries (name, display_name, repo) VALUES (?1, ?2, ?3)",
+            params!["nextjs", "Next.js", "https://github.com/vercel/next.js"],
+        )
+        .expect("legacy library row");
+    }
+
+    let conn = open_connection(&db_path).expect("upgraded connection");
+
+    // The pre-existing row picks up NULL description and the '[]' default.
+    let (description, keywords): (Option<String>, String) = conn
+        .query_row(
+            "SELECT description, keywords FROM libraries WHERE name = ?1",
+            ["nextjs"],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("description and keywords");
+    assert_eq!(description, None);
+    assert_eq!(keywords, "[]");
+
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("user_version");
+    assert_eq!(version, 7);
+}
+
+#[test]
+fn v007_upgrade_backfills_function_signatures_into_fts() {
+    // Finding #4: the V007 forward migration rebuilds documents_fts with a
+    // `function_signatures` column and must backfill it from documents that were
+    // indexed under the old (signature-less) FTS schema, so a keyword search for
+    // a signature-only identifier hits the chunk after upgrade.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("polydocs.db");
+    {
+        // Raw connection bypasses open_connection; register vec0 ourselves so
+        // V001_INIT's documents_vec virtual table compiles under nextest isolation.
+        install_sqlite_vec_auto_extension();
+        let conn = Connection::open(&db_path).expect("v001 connection");
+        conn.execute_batch(V001_INIT).expect("v001 schema");
+        conn.execute_batch(
+            polydocs_infrastructure::dal::migrations::V002_METRICS_EVENT_TYPE_EXPAND,
+        )
+        .expect("v002 schema");
+        conn.execute_batch(polydocs_infrastructure::dal::migrations::V003_LIBRARY_DISPLAY_NAME)
+            .expect("v003 schema");
+        conn.execute_batch(
+            polydocs_infrastructure::dal::migrations::V004_DOCUMENTS_VEC_DELETE_TRIGGER,
+        )
+        .expect("v004 schema");
+        conn.execute_batch(
+            polydocs_infrastructure::dal::migrations::V005_DOCUMENTS_LIBRARY_PATH_INDEX,
+        )
+        .expect("v005 schema");
+        conn.execute_batch(
+            polydocs_infrastructure::dal::migrations::V006_LIBRARY_DESCRIPTION_KEYWORDS,
+        )
+        .expect("v006 schema");
+        conn.pragma_update(None, "user_version", 6)
+            .expect("v006 version");
+        conn.execute(
+            "INSERT INTO libraries (name, display_name, repo) VALUES (?1, ?2, ?3)",
+            params!["nextjs", "Next.js", "https://github.com/vercel/next.js"],
+        )
+        .expect("legacy library row");
+        // The prose deliberately omits the identifier `spawn_blocking`; it lives
+        // only in the JSON-encoded function_signatures column.
+        conn.execute(
+            "INSERT INTO documents (
+                library, path, chunk_index, title, content, last_updated, function_signatures
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                "nextjs",
+                "docs/concurrency.md",
+                0,
+                "Concurrency",
+                "Run heavy work off the async executor.",
+                "2026-05-28T00:00:00Z",
+                r#"["fn spawn_blocking(work: F) -> JoinHandle<R>"]"#,
+            ],
+        )
+        .expect("legacy document row");
+    }
+
+    let conn = open_connection(&db_path).expect("upgraded connection");
+
+    // Pre-existing prose still matches.
+    let prose_hits: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM documents_fts WHERE documents_fts MATCH 'executor'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("prose match");
+    assert_eq!(prose_hits, 1);
+
+    // The backfilled signature identifier is now searchable.
+    let signature_hits: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM documents_fts WHERE documents_fts MATCH 'spawn_blocking'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("signature match");
+    assert_eq!(signature_hits, 1);
+
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("user_version");
+    assert_eq!(version, 7);
 }
 
 #[test]

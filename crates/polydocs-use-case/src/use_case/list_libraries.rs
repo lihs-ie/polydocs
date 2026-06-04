@@ -90,6 +90,8 @@ where
                 commits_behind,
                 oldest_age_days,
                 staleness_band,
+                description: library.description.clone(),
+                keywords: library.keywords.clone(),
             });
         }
 
@@ -178,6 +180,75 @@ mod tests {
         assert_eq!(item.name, "tokio");
         assert_eq!(item.chunk_count, 42);
         assert_eq!(item.commits_behind, 0);
+    }
+
+    #[tokio::test]
+    async fn surfaces_description_and_keywords_from_library() {
+        // Finding #11/#19: an agent must be able to disambiguate libraries by
+        // their preset description + keywords through list_libraries.
+        let mut library = make_library("nextjs");
+        library.description = Some("The React Framework for the Web.".to_string());
+        library.keywords = vec![
+            "react".to_string(),
+            "ssr".to_string(),
+            "framework".to_string(),
+        ];
+
+        let mut doc_store = MockDocStore::new();
+        doc_store
+            .expect_list_libraries()
+            .returning(move || Ok(vec![library.clone()]));
+        doc_store
+            .expect_count_documents_by_library()
+            .returning(|_| Ok(7));
+
+        let use_case = ListLibrariesUseCase::new(Arc::new(doc_store));
+        let output = use_case
+            .execute(ListLibrariesInput::default())
+            .await
+            .unwrap();
+
+        assert_eq!(output.libraries.len(), 1);
+        let item = &output.libraries[0];
+        assert_eq!(
+            item.description.as_deref(),
+            Some("The React Framework for the Web."),
+            "description must be surfaced from the library entity"
+        );
+        assert_eq!(
+            item.keywords,
+            vec![
+                "react".to_string(),
+                "ssr".to_string(),
+                "framework".to_string()
+            ],
+            "keywords must be surfaced in their stored order"
+        );
+    }
+
+    #[tokio::test]
+    async fn defaults_description_to_none_and_keywords_to_empty() {
+        // A library added without preset metadata must surface an empty keyword
+        // list and a `None` description rather than panicking or omitting them.
+        let library = make_library("tokio");
+
+        let mut doc_store = MockDocStore::new();
+        doc_store
+            .expect_list_libraries()
+            .returning(move || Ok(vec![library.clone()]));
+        doc_store
+            .expect_count_documents_by_library()
+            .returning(|_| Ok(0));
+
+        let use_case = ListLibrariesUseCase::new(Arc::new(doc_store));
+        let output = use_case
+            .execute(ListLibrariesInput::default())
+            .await
+            .unwrap();
+
+        let item = &output.libraries[0];
+        assert_eq!(item.description, None);
+        assert!(item.keywords.is_empty());
     }
 
     #[tokio::test]

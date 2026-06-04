@@ -165,6 +165,8 @@ mod tests {
             last_synced_sha: None,
             last_synced_at: None,
             staleness_thresholds: StalenessThresholds::default(),
+            description: None,
+            keywords: Vec::new(),
         }
     }
 

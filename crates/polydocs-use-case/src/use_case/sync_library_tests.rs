@@ -31,6 +31,8 @@ mod tests {
             last_synced_sha: last_sha.map(|s| CommitSha::new(s).unwrap()),
             last_synced_at: None,
             staleness_thresholds: StalenessThresholds::default(),
+            description: None,
+            keywords: Vec::new(),
         }
     }
 

@@ -197,6 +197,8 @@ where
             docs_path.clone(),
             base_url.clone(),
             head_sha,
+            preset.description.clone(),
+            preset.keywords.clone(),
         );
         self.doc_store
             .upsert_library(&library)
@@ -241,6 +243,12 @@ where
         };
 
         let indexed_doc_count = documents.len() as u64;
+
+        // Soft-degrade visibility (finding #15): indexing zero documents is not
+        // an error (the library row is still recorded), but it almost always
+        // means `docs_path` matched no files. Warn on stderr so the user can
+        // fix the path instead of believing the add succeeded with content.
+        warn_if_zero_documents_indexed(indexed_doc_count, &library_identifier, docs_path.as_str());
 
         // Stage 5: Write documents (UoW transaction). The library row was already
         // upserted in Stage 3.4 (outside the UoW) so the blame_cache FK target
@@ -474,6 +482,10 @@ where
             docs_path.clone(),
             base_url.clone(),
             head_sha,
+            // The manual (URL-driven) path has no preset to source discovery
+            // metadata from; description/keywords stay empty.
+            None,
+            Vec::new(),
         );
         self.doc_store
             .upsert_library(&library)
@@ -516,6 +528,11 @@ where
 
         let indexed_doc_count = documents.len() as u64;
 
+        // Soft-degrade visibility (finding #15): mirror the preset-driven path —
+        // zero indexed documents is non-fatal but almost always a wrong
+        // `docs_path`; warn on stderr rather than succeeding silently.
+        warn_if_zero_documents_indexed(indexed_doc_count, &library_identifier, docs_path.as_str());
+
         // Stage 5: Write documents (UoW transaction). The library row was already
         // upserted in Stage 3.4 (outside the UoW); this transaction only writes
         // the document chunks.
@@ -551,6 +568,32 @@ where
 // ─────────────────────────────────────────────────────────────────────────────
 // Shared helpers
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Warns (to stderr) when an add/index run produced zero documents.
+///
+/// Finding #15 soft-degrade: a preset or URL that indexes nothing still records
+/// the library row and returns `Ok` (no hard error), but a zero count is almost
+/// always a wrong `docs_path` that matched no files. The warning makes that
+/// visible. Goes to STDERR only so it never corrupts MCP stdout JSON.
+fn warn_if_zero_documents_indexed(
+    indexed_doc_count: u64,
+    library_identifier: &LibraryIdentifier,
+    docs_path: &str,
+) {
+    if indexed_doc_count == 0 {
+        eprintln!("{}", zero_documents_warning(library_identifier, docs_path));
+    }
+}
+
+/// Builds the actionable zero-document warning message (pure; unit-tested).
+fn zero_documents_warning(library_identifier: &LibraryIdentifier, docs_path: &str) -> String {
+    format!(
+        "warn: indexed 0 documents for '{}'; docs_path '{}' likely matched no files \
+         (check the path or --docs-path)",
+        library_identifier.as_str(),
+        docs_path
+    )
+}
 
 /// Resolve the FILE-level last-edit time for a single source file via git blame.
 ///
@@ -662,9 +705,13 @@ fn build_library_with_sha(
     docs_path: DocsPath,
     base_url: BaseUrl,
     head_sha: polydocs_domain::CommitSha,
+    description: Option<String>,
+    keywords: Vec<String>,
 ) -> Library {
     let mut library = Library::new(identifier, name, repo, branch, docs_path, base_url);
     library.update_synced_sha(head_sha, Utc::now());
+    library.description = description;
+    library.keywords = keywords;
     library
 }
 
@@ -1637,5 +1684,40 @@ mod collect_and_parse_files_tests {
             "good.md",
             "the surviving file must be good.md"
         );
+    }
+}
+
+#[cfg(test)]
+mod zero_documents_warning_tests {
+    use polydocs_domain::LibraryIdentifier;
+
+    use super::{warn_if_zero_documents_indexed, zero_documents_warning};
+
+    #[test]
+    fn warning_names_library_and_docs_path() {
+        let library = LibraryIdentifier::new("nextjs").unwrap();
+        let warning = zero_documents_warning(&library, "wrong/path");
+
+        assert!(warning.starts_with("warn:"), "got: {warning}");
+        assert!(
+            warning.contains("0 documents"),
+            "the warning must state that zero documents were indexed, got: {warning}"
+        );
+        assert!(
+            warning.contains("nextjs"),
+            "the library identifier must be named, got: {warning}"
+        );
+        assert!(
+            warning.contains("wrong/path"),
+            "the offending docs_path must be echoed back, got: {warning}"
+        );
+    }
+
+    #[test]
+    fn nonzero_count_does_not_panic() {
+        // The emitter is a no-op for a healthy count; only the zero path warns.
+        let library = LibraryIdentifier::new("tokio").unwrap();
+        warn_if_zero_documents_indexed(0, &library, "docs"); // warns to stderr
+        warn_if_zero_documents_indexed(42, &library, "docs"); // silent
     }
 }

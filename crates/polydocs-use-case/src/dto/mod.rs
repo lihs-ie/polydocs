@@ -38,7 +38,9 @@ pub struct SearchResultItem {
     pub chunk_index: u32,
     pub title: String,
     pub url: String,
-    /// Rendered content with staleness header (and optional warning) prepended.
+    /// Raw chunk content. The presentation layer renders the staleness header
+    /// (see `render_chunk_content`); the use case no longer prepends it, so the
+    /// MCP `search` and `read` tools render it once and identically.
     pub content: String,
     /// ISO 8601 date of last document update.
     pub last_updated: String,
@@ -156,6 +158,12 @@ pub struct LibrarySummaryItem {
     /// "fresh" | "recent" | "stale" | "outdated" derived from `oldest_age_days`.
     /// Defaults to "fresh" when `oldest_age_days` is unknown.
     pub staleness_band: String,
+    /// One-line human-readable summary, surfaced so an agent can disambiguate
+    /// libraries. `None` when the library was added without a preset
+    /// description.
+    pub description: Option<String>,
+    /// Free-form search keywords aiding discovery, in their stored order.
+    pub keywords: Vec<String>,
 }
 
 // ─────────────────────────────────────────────

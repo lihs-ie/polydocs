@@ -77,6 +77,19 @@ pub fn resolve_presets_dir() -> Option<PathBuf> {
     None
 }
 
+/// Returns `true` when the embedding model files are already cached in
+/// `model_directory`, meaning [`CandleEmbedder::with_download`] will load them
+/// from disk without downloading anything.
+///
+/// The file names mirror the HuggingFace artifacts the infrastructure
+/// downloader writes (`model.safetensors` + `tokenizer.json`). This is only a
+/// best-effort hint for the "Downloading embedding model…" notice; the
+/// downloader remains the source of truth for whether a download actually runs.
+fn model_files_present(model_directory: &std::path::Path) -> bool {
+    model_directory.join("model.safetensors").exists()
+        && model_directory.join("tokenizer.json").exists()
+}
+
 /// Shared wired infrastructure.
 ///
 /// All concrete Infrastructure types are constructed here. The `Connection` is
@@ -184,8 +197,23 @@ impl Infrastructure {
     pub async fn ensure_embedder(&self) -> Arc<dyn Embedder> {
         self.embedder
             .get_or_init(|| async {
-                match CandleEmbedder::with_download(&mini_lm_model_directory()).await {
-                    Ok(candle_embedder) => Arc::new(candle_embedder) as Arc<dyn Embedder>,
+                let model_directory = mini_lm_model_directory();
+                // The download is a multi-second (~90 MB) hang on first run.
+                // Surface a one-line progress notice on stderr so the CLI does
+                // not appear frozen — but only when the model is not already
+                // cached, otherwise `with_download` returns immediately and the
+                // notice would be misleading.
+                let download_expected = !model_files_present(&model_directory);
+                if download_expected {
+                    eprintln!("Downloading embedding model (~once)…");
+                }
+                match CandleEmbedder::with_download(&model_directory).await {
+                    Ok(candle_embedder) => {
+                        if download_expected {
+                            eprintln!("Embedding model ready.");
+                        }
+                        Arc::new(candle_embedder) as Arc<dyn Embedder>
+                    }
                     Err(error) => {
                         tracing::warn!(
                             "CandleEmbedder unavailable, falling back to FTS5-only: {error}"
@@ -463,13 +491,24 @@ impl McpBackend for RealMcpBackend {
             .await
             .map_err(map_read_error)?;
 
+        // Prepend the same staleness header the `search` tool renders so an agent
+        // reading a whole document (or a single chunk) still sees the freshness
+        // signal (finding #10). The read use case leaves `content` un-prefixed,
+        // so this applies the header exactly once.
+        let content = render_chunk_content(
+            &output.last_updated,
+            output.age_days,
+            &output.staleness_band,
+            &output.content,
+        );
+
         Ok(json!({
             "library": output.library,
             "path": output.path,
             "chunk_index": output.chunk_index,
             "title": output.title,
             "url": output.url,
-            "content": output.content,
+            "content": content,
             "last_updated": output.last_updated,
             "age_days": output.age_days,
             "staleness_band": output.staleness_band,
@@ -496,6 +535,8 @@ impl McpBackend for RealMcpBackend {
                 json!({
                     "name": library.name,
                     "version": library.version,
+                    "description": library.description,
+                    "keywords": library.keywords,
                     "last_indexed": library.last_indexed,
                     "total_chunks": library.chunk_count,
                     "oldest_age_days": library.oldest_age_days,
@@ -542,6 +583,13 @@ fn map_read_error(error: ReadDocumentUseCaseError) -> BackendFailure {
         ReadDocumentUseCaseError::NotFound { doc_id } => BackendFailure {
             kind: McpErrorKind::DocumentNotFound,
             detail: format!("document not found: doc_id={doc_id:?}"),
+        },
+        ReadDocumentUseCaseError::LibraryNotFound { name, suggestions } => BackendFailure {
+            kind: McpErrorKind::LibraryNotFound,
+            detail: format!(
+                "library not found: {name}{}",
+                format_did_you_mean_suffix(&suggestions)
+            ),
         },
         ReadDocumentUseCaseError::InvalidInput { reason } => BackendFailure {
             kind: McpErrorKind::InvalidParams,

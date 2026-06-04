@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::Once;
 
 use chrono::Utc;
 use polydocs_domain::{
@@ -13,8 +14,10 @@ use crate::error::SearchUseCaseError;
 /// DD-101: SearchUseCase (UC-001).
 ///
 /// Combines FTS5 keyword search and vector (semantic) search via
-/// `HybridSearchService`, annotates each result with staleness metadata,
-/// and applies the staleness header / warning prefix to the rendered content.
+/// `HybridSearchService` and annotates each result with staleness metadata as
+/// structured fields. Rendering the staleness header into the chunk text is a
+/// presentation concern (`render_chunk_content`), so it is applied once at the
+/// MCP boundary rather than here.
 ///
 /// # Degraded modes
 /// * `EmbedderError::Unavailable` — falls back to FTS5-only; returns `Ok`.
@@ -181,11 +184,18 @@ where
             // means a loaded-but-failing model can now return InferenceFailed /
             // Timeout / DownloadFailed / ModelNotFound, not only Unavailable;
             // all of them must fall back to FTS5-only.
-            Err(HybridSearchError::Embedder(_)) => self
-                .hybrid_search
-                .search(query, library, limit, SearchMode::Keyword)
-                .await
-                .map_err(SearchUseCaseError::Search),
+            //
+            // Surface a one-line stderr warning the FIRST time this happens so
+            // the agent knows results are keyword-only, not silently degraded.
+            // (Hybrid mode already warns inside `HybridSearchService::hybrid`;
+            // this covers the explicit semantic→keyword retry path.)
+            Err(HybridSearchError::Embedder(_)) => {
+                warn_keyword_only_degraded_once();
+                self.hybrid_search
+                    .search(query, library, limit, SearchMode::Keyword)
+                    .await
+                    .map_err(SearchUseCaseError::Search)
+            }
 
             Err(other) => Err(SearchUseCaseError::Search(other)),
         }
@@ -234,25 +244,6 @@ fn build_result_item(
     score: f64,
 ) -> SearchResultItem {
     let band_str = staleness_band_label(staleness_info.staleness_band);
-    let last_updated_str = document.last_updated.format("%Y-%m-%d").to_string();
-
-    // Staleness header prepended to every chunk (DoD §rendered content).
-    let header = format!(
-        "[updated: {}, {} days ago, {}]",
-        last_updated_str, staleness_info.age_days, band_str
-    );
-
-    // Optional warning suffix for stale / outdated chunks (DoD §warning marker).
-    let warning = if staleness_info.staleness_band.is_warning() {
-        format!(
-            "\n\n⚠️ [WARNING: this doc is {} days old, verify against upstream]",
-            staleness_info.age_days
-        )
-    } else {
-        String::new()
-    };
-
-    let content = format!("{}\n{}{}", header, document.content.as_str(), warning);
 
     SearchResultItem {
         doc_id: document.identifier.as_i64(),
@@ -261,7 +252,11 @@ fn build_result_item(
         chunk_index: document.chunk_index,
         title: document.title.as_str().to_string(),
         url: document.url.as_str().to_string(),
-        content,
+        // Raw chunk content. Rendering the staleness header is a presentation
+        // concern: the MCP backend applies `render_chunk_content` exactly once,
+        // so search and read stay consistent and the header is never
+        // double-prefixed (it previously was, in two different date formats).
+        content: document.content.as_str().to_string(),
         last_updated: document.last_updated.to_rfc3339(),
         age_days: staleness_info.age_days,
         staleness_band: band_str.to_string(),
@@ -302,6 +297,24 @@ fn tokenize_query(query: &str) -> String {
         .filter(|token| !token.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The one-line warning emitted (to stderr) when a query degrades to
+/// keyword-only because the embedding model is unavailable or failing.
+fn keyword_only_degraded_warning() -> &'static str {
+    "warn: embedding model unavailable; search running in keyword-only (FTS5) mode"
+}
+
+/// Emits [`keyword_only_degraded_warning`] to STDERR exactly once per process.
+///
+/// MCP uses STDOUT for protocol JSON, so the warning must never touch stdout.
+/// The `Once` gate keeps a long-lived server from spamming the same line on
+/// every degraded query while still signalling the condition the first time.
+fn warn_keyword_only_degraded_once() {
+    static WARNED: Once = Once::new();
+    WARNED.call_once(|| {
+        eprintln!("{}", keyword_only_degraded_warning());
+    });
 }
 
 #[cfg(test)]
@@ -349,6 +362,33 @@ mod tests {
         assert_eq!(staleness_band_label(StalenessBand::Recent), "recent");
         assert_eq!(staleness_band_label(StalenessBand::Stale), "stale");
         assert_eq!(staleness_band_label(StalenessBand::Outdated), "outdated");
+    }
+
+    // ── keyword-only degradation warning ──────────────────────────────────
+
+    #[test]
+    fn keyword_only_warning_is_actionable_and_names_the_mode() {
+        let warning = keyword_only_degraded_warning();
+        assert!(
+            warning.starts_with("warn:"),
+            "the line must be recognisably a warning, got: {warning}"
+        );
+        assert!(
+            warning.contains("embedding model"),
+            "the warning must name the embedding model as the unavailable component, got: {warning}"
+        );
+        assert!(
+            warning.contains("keyword-only") && warning.contains("FTS5"),
+            "the warning must state the keyword-only (FTS5) fallback, got: {warning}"
+        );
+    }
+
+    #[test]
+    fn warn_keyword_only_degraded_once_is_idempotent() {
+        // Calling the gated emitter repeatedly must not panic; the `Once` gate
+        // ensures at most one stderr line per process (de-spam contract).
+        warn_keyword_only_degraded_once();
+        warn_keyword_only_degraded_once();
     }
 
     // ── From<SearchModeDto> for SearchMode ────────────────────────────────
@@ -422,7 +462,7 @@ mod integration_tests {
     }
 
     #[tokio::test]
-    async fn returns_results_with_staleness_header() {
+    async fn returns_results_with_raw_content_and_staleness_fields() {
         let doc_id = DocumentIdentifier::from(1);
         let doc = make_document(doc_id, "tokio");
         let embedding = Embedding::new(vec![0.1; 384]).unwrap();
@@ -462,7 +502,14 @@ mod integration_tests {
 
         let item = &output.results[0];
         assert_eq!(item.doc_id, 1);
-        assert!(item.content.starts_with("[updated:"));
+        // The use case returns RAW content; the staleness header is a
+        // presentation concern rendered once at the MCP boundary.
+        assert_eq!(item.content, "Some content here.");
+        assert!(
+            !item.content.contains("[updated:"),
+            "use-case content must not carry a staleness header; got {:?}",
+            item.content
+        );
         assert_eq!(item.staleness_band, "fresh");
         assert_eq!(item.function_signatures, vec!["fn foo()"]);
     }
@@ -629,7 +676,7 @@ mod integration_tests {
     }
 
     #[tokio::test]
-    async fn stale_content_includes_warning_marker() {
+    async fn stale_content_is_flagged_via_staleness_band() {
         let doc_id = DocumentIdentifier::from(5);
         // Create a document that is 400 days old → Stale band.
         let old_date = Utc::now() - chrono::Duration::days(400);
@@ -667,13 +714,23 @@ mod integration_tests {
         let output = use_case.execute(input).await.unwrap();
         assert_eq!(output.results.len(), 1);
         let item = &output.results[0];
+        // The use case flags staleness via structured fields; the presentation
+        // layer (render_chunk_content) turns a stale/outdated band into the
+        // human-readable warning. Content itself stays raw.
         assert!(
-            item.content.contains("⚠️"),
-            "expected warning marker in stale content"
+            matches!(item.staleness_band.as_str(), "stale" | "outdated"),
+            "a 400-day-old doc must be flagged as a warning band; got {:?}",
+            item.staleness_band
         );
         assert!(
-            item.content.contains("verify against upstream"),
-            "expected upstream warning text"
+            item.age_days >= 365,
+            "expected a large age; got {}",
+            item.age_days
+        );
+        assert!(
+            !item.content.contains("[updated:") && !item.content.contains("⚠️"),
+            "use-case content must be raw; got {:?}",
+            item.content
         );
     }
 

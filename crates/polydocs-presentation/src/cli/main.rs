@@ -246,6 +246,20 @@ enum Command {
         format: String,
     },
 
+    /// Inspect the preset registry (list available presets).
+    ///
+    /// `preset list` prints every preset bundled with polydocs (or loaded from a
+    /// user presets directory), so an agent can discover what is available
+    /// instead of guessing preset names for `polydocs add --preset`.
+    ///
+    /// Exit codes:
+    ///   0  success
+    ///   5  registry load / IO error
+    Preset {
+        #[command(subcommand)]
+        action: PresetAction,
+    },
+
     /// Validate preset YAML files in the registry.
     ///
     /// Exit codes:
@@ -337,6 +351,13 @@ enum Command {
     },
 }
 
+/// Subcommands for `polydocs preset`.
+#[derive(Debug, Subcommand)]
+enum PresetAction {
+    /// List all available presets (identifier, repo, docs path, description).
+    List,
+}
+
 /// Subcommands for `polydocs trust`.
 #[derive(Debug, Subcommand)]
 enum TrustAction {
@@ -401,7 +422,7 @@ async fn dispatch(cli: Cli) -> i32 {
             let infra = match Infrastructure::build(db_path) {
                 Ok(infra) => infra,
                 Err(error) => {
-                    eprintln!("error: failed to initialize database: {error}");
+                    report_database_init_failure(db_path, &*error);
                     return 5;
                 }
             };
@@ -415,7 +436,7 @@ async fn dispatch(cli: Cli) -> i32 {
             let infra = match Infrastructure::build(db_path) {
                 Ok(infra) => infra,
                 Err(error) => {
-                    eprintln!("error: failed to initialize database: {error}");
+                    report_database_init_failure(db_path, &*error);
                     return 5;
                 }
             };
@@ -426,7 +447,7 @@ async fn dispatch(cli: Cli) -> i32 {
             let infra = match Infrastructure::build(db_path) {
                 Ok(infra) => infra,
                 Err(error) => {
-                    eprintln!("error: failed to initialize database: {error}");
+                    report_database_init_failure(db_path, &*error);
                     return 5;
                 }
             };
@@ -448,7 +469,7 @@ async fn dispatch(cli: Cli) -> i32 {
             let infra = match Infrastructure::build(db_path) {
                 Ok(infra) => infra,
                 Err(error) => {
-                    eprintln!("error: failed to initialize database: {error}");
+                    report_database_init_failure(db_path, &*error);
                     return 5;
                 }
             };
@@ -469,7 +490,7 @@ async fn dispatch(cli: Cli) -> i32 {
             let infra = match Infrastructure::build(db_path) {
                 Ok(infra) => infra,
                 Err(error) => {
-                    eprintln!("error: failed to initialize database: {error}");
+                    report_database_init_failure(db_path, &*error);
                     return 5;
                 }
             };
@@ -482,7 +503,7 @@ async fn dispatch(cli: Cli) -> i32 {
             let infra = match Infrastructure::build(db_path) {
                 Ok(infra) => infra,
                 Err(error) => {
-                    eprintln!("error: failed to initialize database: {error}");
+                    report_database_init_failure(db_path, &*error);
                     return 5;
                 }
             };
@@ -494,11 +515,22 @@ async fn dispatch(cli: Cli) -> i32 {
             run_metrics(&infra, format).await
         }
 
+        Command::Preset { action } => {
+            let infra = match Infrastructure::build(db_path) {
+                Ok(infra) => infra,
+                Err(error) => {
+                    report_database_init_failure(db_path, &*error);
+                    return 5;
+                }
+            };
+            run_preset(&infra, action, global_json).await
+        }
+
         Command::PresetValidate { preset, all } => {
             let infra = match Infrastructure::build(db_path) {
                 Ok(infra) => infra,
                 Err(error) => {
-                    eprintln!("error: failed to initialize database: {error}");
+                    report_database_init_failure(db_path, &*error);
                     return 5;
                 }
             };
@@ -525,7 +557,7 @@ async fn dispatch(cli: Cli) -> i32 {
             let infra = match Infrastructure::build(db_path) {
                 Ok(infra) => infra,
                 Err(error) => {
-                    eprintln!("error: failed to initialize database: {error}");
+                    report_database_init_failure(db_path, &*error);
                     return 5;
                 }
             };
@@ -614,8 +646,9 @@ async fn run_add(
                         eprintln!("error: {error}");
                         2
                     }
-                    AddLibraryUseCaseError::UntrustedOrigin { .. } => {
+                    AddLibraryUseCaseError::UntrustedOrigin { url } => {
                         eprintln!("error: {error}");
+                        print_untrusted_origin_hint(url);
                         3
                     }
                     AddLibraryUseCaseError::Transaction(_) => {
@@ -685,8 +718,9 @@ async fn run_add(
                         eprintln!("error: {error}");
                         2
                     }
-                    AddLibraryUseCaseError::UntrustedOrigin { .. } => {
+                    AddLibraryUseCaseError::UntrustedOrigin { url } => {
                         eprintln!("error: {error}");
+                        print_untrusted_origin_hint(url);
                         3
                     }
                     AddLibraryUseCaseError::Transaction(_) => {
@@ -1063,6 +1097,31 @@ async fn run_preset_validate(infra: &Infrastructure, preset: Option<String>, all
     }
 }
 
+async fn run_preset(infra: &Infrastructure, action: PresetAction, json: bool) -> i32 {
+    use polydocs_domain::PresetRegistry as _;
+
+    match action {
+        PresetAction::List => {
+            let presets = infra.preset_registry.all();
+            if json {
+                match format_preset_list_json(&presets) {
+                    Ok(rendered) => {
+                        println!("{rendered}");
+                        0
+                    }
+                    Err(error) => {
+                        eprintln!("error: failed to serialize presets: {error}");
+                        5
+                    }
+                }
+            } else {
+                print!("{}", format_preset_list_table(&presets));
+                0
+            }
+        }
+    }
+}
+
 async fn run_eval(
     library: Option<String>,
     questions: std::path::PathBuf,
@@ -1073,7 +1132,7 @@ async fn run_eval(
     let infra = match Infrastructure::build(None) {
         Ok(infra) => infra,
         Err(error) => {
-            eprintln!("error: failed to initialize database: {error}");
+            report_database_init_failure(None, &*error);
             return 5;
         }
     };
@@ -1405,6 +1464,124 @@ fn format_did_you_mean(suggestions: &[String]) -> Option<String> {
     } else {
         Some(format!("did you mean: {}?", suggestions.join(", ")))
     }
+}
+
+/// Prints an actionable follow-up after an untrusted-origin rejection.
+///
+/// Tells the user exactly which `polydocs trust add` invocation will whitelist
+/// the rejected origin so a retry succeeds. The origin is derived from the
+/// rejected `url` (scheme + host) when it parses, otherwise the raw URL is used.
+fn print_untrusted_origin_hint(url: &str) {
+    let origin = trusted_origin_prefix(url).unwrap_or_else(|| url.to_string());
+    eprintln!("Run 'polydocs trust add {origin}' to approve this origin, then retry.");
+}
+
+/// Extracts the `scheme://host[:port]/` prefix from a URL for use as a trust
+/// allowlist entry. Returns `None` when the URL has no `scheme://host` shape.
+///
+/// This is a deliberately small string split (no `url` crate dependency in the
+/// presentation layer): it keeps the scheme and authority and drops the path so
+/// the suggested `trust add` entry whitelists the whole host, not just one repo.
+fn trusted_origin_prefix(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if scheme.is_empty() {
+        return None;
+    }
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if authority.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{authority}/"))
+}
+
+/// Renders the `preset list` table (human-readable form).
+///
+/// Each preset occupies one row: identifier, repository URL, docs path, and the
+/// optional one-line description. The returned string ends with a trailing
+/// newline so callers can `print!` it directly. Rows are sorted by identifier so
+/// the output is deterministic regardless of registry iteration order.
+fn format_preset_list_table(presets: &[&polydocs_domain::Preset]) -> String {
+    let mut sorted: Vec<&polydocs_domain::Preset> = presets.to_vec();
+    sorted.sort_by(|left, right| left.identifier.as_str().cmp(right.identifier.as_str()));
+
+    let mut output = String::new();
+    output.push_str(&format!(
+        "{:<20} {:<45} {:<16} {}\n",
+        "PRESET", "REPO", "DOCS_PATH", "DESCRIPTION"
+    ));
+    output.push_str(&"─".repeat(100));
+    output.push('\n');
+
+    if sorted.is_empty() {
+        output.push_str("No presets available.\n");
+        return output;
+    }
+
+    for preset in &sorted {
+        output.push_str(&format!(
+            "{:<20} {:<45} {:<16} {}\n",
+            preset.identifier.as_str(),
+            preset.repo.as_str(),
+            preset.docs_path.as_str(),
+            preset.description.as_deref().unwrap_or("—"),
+        ));
+    }
+    output.push('\n');
+    output.push_str(&format!(
+        "{} presets. Use 'polydocs add <library> --preset <PRESET>' to index one.\n",
+        sorted.len()
+    ));
+    output
+}
+
+/// Renders the `preset list` output as a JSON array (one object per preset).
+///
+/// Each object carries `identifier`, `name`, `repo`, `docs_path`, and (when
+/// present) `description`, mirroring the fields an agent needs to choose a
+/// preset for `polydocs add --preset`. Entries are sorted by identifier for
+/// deterministic output.
+fn format_preset_list_json(
+    presets: &[&polydocs_domain::Preset],
+) -> Result<String, serde_json::Error> {
+    let mut sorted: Vec<&polydocs_domain::Preset> = presets.to_vec();
+    sorted.sort_by(|left, right| left.identifier.as_str().cmp(right.identifier.as_str()));
+
+    let entries: Vec<serde_json::Value> = sorted
+        .iter()
+        .map(|preset| {
+            serde_json::json!({
+                "identifier": preset.identifier.as_str(),
+                "name": preset.name.as_str(),
+                "repo": preset.repo.as_str(),
+                "docs_path": preset.docs_path.as_str(),
+                "description": preset.description,
+            })
+        })
+        .collect();
+
+    serde_json::to_string(&entries)
+}
+
+/// Prints an actionable diagnostic when the database cannot be opened.
+///
+/// In addition to the underlying error, this surfaces the database path that
+/// was attempted and the most common recoverable causes (directory permissions,
+/// the `POLYDOCS_DB_PATH` override, or another polydocs process holding the
+/// lock).
+fn report_database_init_failure(
+    db_path: Option<&std::path::Path>,
+    error: &(dyn std::error::Error + Send + Sync),
+) {
+    let path_display = match db_path {
+        Some(path) => path.display().to_string(),
+        None => "the default location (~/.local/share/polydocs/polydocs.db)".to_string(),
+    };
+    eprintln!("error: failed to initialize database at {path_display}: {error}");
+    eprintln!(
+        "hint: check that the directory exists and is writable, override the path with the \
+         POLYDOCS_DB_PATH environment variable, and ensure no other polydocs process is holding \
+         the database lock."
+    );
 }
 
 /// Maps an age in days to a staleness band string for the list table output.
@@ -2006,5 +2183,160 @@ mod tests {
             format_did_you_mean(&["next.js".to_string(), "nuxt".to_string()]),
             Some("did you mean: next.js, nuxt?".to_string())
         );
+    }
+
+    // --- preset list ----------------------------------------------------------
+
+    #[test]
+    fn preset_list_subcommand_parses() {
+        let cli = Cli::try_parse_from(["polydocs", "preset", "list"]).expect("preset list parses");
+        assert!(
+            matches!(
+                &cli.command,
+                Command::Preset {
+                    action: PresetAction::List
+                }
+            ),
+            "unexpected: {:?}",
+            cli.command
+        );
+    }
+
+    #[test]
+    fn preset_requires_a_subcommand() {
+        assert!(
+            Cli::try_parse_from(["polydocs", "preset"]).is_err(),
+            "bare 'preset' without a subcommand should be rejected"
+        );
+    }
+
+    /// Builds a `Preset` for formatting tests with the given identifier,
+    /// repository, docs path, and optional description.
+    fn make_preset(
+        identifier: &str,
+        repo: &str,
+        docs_path: &str,
+        description: Option<&str>,
+    ) -> polydocs_domain::Preset {
+        polydocs_domain::Preset::new(
+            polydocs_domain::PresetIdentifier::new(identifier).expect("valid identifier"),
+            polydocs_domain::LibraryName::new(identifier).expect("valid name"),
+            polydocs_domain::BaseUrl::new(repo).expect("valid repo url"),
+            "main".to_string(),
+            polydocs_domain::DocsPath::new(docs_path).expect("valid docs path"),
+            polydocs_domain::BaseUrl::new("https://example.com/docs").expect("valid base url"),
+            vec!["md".to_string()],
+            description.map(str::to_string),
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn preset_list_table_lists_each_preset_sorted_by_identifier() {
+        let nextjs = make_preset(
+            "nextjs",
+            "https://github.com/vercel/next.js",
+            "docs",
+            Some("The React Framework."),
+        );
+        let astro = make_preset(
+            "astro",
+            "https://github.com/withastro/docs",
+            "src/content",
+            None,
+        );
+        let presets = vec![&nextjs, &astro];
+
+        let table = format_preset_list_table(&presets);
+
+        assert!(table.contains("PRESET"), "header missing: {table}");
+        assert!(
+            table.contains("nextjs"),
+            "nextjs identifier missing: {table}"
+        );
+        assert!(
+            table.contains("https://github.com/vercel/next.js"),
+            "repo missing: {table}"
+        );
+        assert!(
+            table.contains("The React Framework."),
+            "description missing: {table}"
+        );
+        // The preset with no description renders an em dash placeholder.
+        assert!(
+            table.contains('—'),
+            "missing-description placeholder: {table}"
+        );
+        // Sorted ascending by identifier: astro must precede nextjs.
+        let astro_index = table.find("astro").expect("astro listed");
+        let nextjs_index = table.find("nextjs").expect("nextjs listed");
+        assert!(astro_index < nextjs_index, "rows not sorted: {table}");
+        assert!(
+            table.contains("2 presets."),
+            "count footer missing: {table}"
+        );
+    }
+
+    #[test]
+    fn preset_list_table_handles_empty_registry() {
+        let table = format_preset_list_table(&[]);
+        assert!(
+            table.contains("No presets available."),
+            "empty-registry message missing: {table}"
+        );
+    }
+
+    #[test]
+    fn preset_list_json_emits_sorted_array_with_expected_fields() {
+        let nextjs = make_preset(
+            "nextjs",
+            "https://github.com/vercel/next.js",
+            "docs",
+            Some("The React Framework."),
+        );
+        let astro = make_preset(
+            "astro",
+            "https://github.com/withastro/docs",
+            "src/content",
+            None,
+        );
+        let presets = vec![&nextjs, &astro];
+
+        let rendered = format_preset_list_json(&presets).expect("json serializes");
+        let value: serde_json::Value = serde_json::from_str(&rendered).expect("valid json");
+        let array = value.as_array().expect("top-level array");
+
+        assert_eq!(array.len(), 2);
+        // Sorted ascending by identifier.
+        assert_eq!(array[0]["identifier"], "astro");
+        assert_eq!(array[1]["identifier"], "nextjs");
+        assert_eq!(array[1]["repo"], "https://github.com/vercel/next.js");
+        assert_eq!(array[1]["docs_path"], "docs");
+        assert_eq!(array[1]["description"], "The React Framework.");
+        // A preset without a description serializes the field as JSON null.
+        assert!(array[0]["description"].is_null());
+    }
+
+    // --- untrusted-origin hint -------------------------------------------------
+
+    #[test]
+    fn trusted_origin_prefix_strips_path_to_host() {
+        assert_eq!(
+            trusted_origin_prefix("https://github.com/some-org/some-repo"),
+            Some("https://github.com/".to_string())
+        );
+    }
+
+    #[test]
+    fn trusted_origin_prefix_keeps_port() {
+        assert_eq!(
+            trusted_origin_prefix("https://example.com:8443/org/repo"),
+            Some("https://example.com:8443/".to_string())
+        );
+    }
+
+    #[test]
+    fn trusted_origin_prefix_returns_none_without_scheme() {
+        assert_eq!(trusted_origin_prefix("github.com/org/repo"), None);
     }
 }

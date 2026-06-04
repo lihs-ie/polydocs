@@ -216,8 +216,16 @@ fn nearest_keys<'a>(
     query: &str,
     n: usize,
 ) -> Vec<&'a str> {
+    // Preset keys are lowercase while callers query in natural case (e.g.
+    // "NextJS"). Case-fold both sides so similarity reflects spelling, not casing.
+    let query = query.to_lowercase();
     let mut scored: Vec<(f64, &'a str)> = candidates
-        .map(|candidate| (strsim::jaro_winkler(query, candidate), candidate))
+        .map(|candidate| {
+            (
+                strsim::jaro_winkler(&query, &candidate.to_lowercase()),
+                candidate,
+            )
+        })
         .filter(|(score, _)| *score >= NEAREST_SIMILARITY_THRESHOLD)
         .collect();
 
@@ -607,5 +615,20 @@ base_url: "https://example.com/{identifier}"
             suggestions.contains(&"nextjs"),
             "bundled nearest('nextjss') must include 'nextjs', got: {suggestions:?}"
         );
+    }
+
+    #[test]
+    fn nearest_matching_is_case_insensitive() {
+        // Preset identifiers are lowercase, but agents query in natural case.
+        // Both a mixed-case and an all-caps query must surface the lowercase key.
+        let registry = nextjs_only_registry();
+        for query in ["NextJS", "NEXTJS"] {
+            let suggestions = registry.nearest(query, 3);
+            assert_eq!(
+                suggestions,
+                vec!["nextjs"],
+                "nearest('{query}') must suggest 'nextjs'"
+            );
+        }
     }
 }

@@ -7,3 +7,7 @@ pub const V004_DOCUMENTS_VEC_DELETE_TRIGGER: &str =
     include_str!("migrations/V004__documents_vec_delete_trigger.sql");
 pub const V005_DOCUMENTS_LIBRARY_PATH_INDEX: &str =
     include_str!("migrations/V005__documents_library_path_index.sql");
+pub const V006_LIBRARY_DESCRIPTION_KEYWORDS: &str =
+    include_str!("migrations/V006__library_description_keywords.sql");
+pub const V007_DOCUMENTS_FTS_FUNCTION_SIGNATURES: &str =
+    include_str!("migrations/V007__documents_fts_function_signatures.sql");

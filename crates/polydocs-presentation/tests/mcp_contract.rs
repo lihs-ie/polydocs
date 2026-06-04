@@ -84,6 +84,20 @@ fn read_and_list_schemas_are_token_conscious() {
         list["outputSchema"]["properties"]["libraries"]["items"]["required"],
         json!(["name", "total_chunks", "commits_behind"])
     );
+    // Findings #11/#19: list_libraries must advertise discovery metadata so an
+    // agent can disambiguate libraries by description + keywords.
+    let library_properties =
+        &list["outputSchema"]["properties"]["libraries"]["items"]["properties"];
+    assert_eq!(
+        library_properties["description"]["type"],
+        json!(["string", "null"]),
+        "list_libraries must advertise a nullable description"
+    );
+    assert_eq!(
+        library_properties["keywords"]["type"], "array",
+        "list_libraries must advertise a keywords array"
+    );
+    assert_eq!(library_properties["keywords"]["items"]["type"], "string");
 }
 
 #[test]
