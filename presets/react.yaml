@@ -7,3 +7,13 @@ base_url: "https://react.dev/reference"
 extensions:
   - md
   - mdx
+description: JavaScript library for building user interfaces with components, hooks, and a declarative rendering model.
+keywords:
+  - react
+  - javascript
+  - typescript
+  - ui
+  - components
+  - hooks
+  - frontend
+  - jsx

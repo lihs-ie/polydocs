@@ -7,3 +7,13 @@ base_url: "https://docs.rs/axum/latest/axum"
 extensions:
   - md
   - rs
+description: Ergonomic and modular web application framework for Rust built on Tokio, Tower, and Hyper.
+keywords:
+  - rust
+  - web framework
+  - http
+  - tokio
+  - tower
+  - hyper
+  - async
+  - routing

@@ -2,7 +2,16 @@ identifier: tokio
 name: "Tokio"
 repo: "https://github.com/tokio-rs/website"
 branch: "master"
-docs_path: "content/tokio/docs"
+docs_path: "content/tokio"
 base_url: "https://tokio.rs/tokio/tutorial"
 extensions:
   - md
+description: Asynchronous runtime for Rust providing the building blocks for writing network applications (tasks, I/O, timers, sync primitives).
+keywords:
+  - rust
+  - async
+  - runtime
+  - tokio
+  - futures
+  - networking
+  - concurrency
