@@ -93,8 +93,17 @@ local checkCoverage = new Task {
 
 local checkAll = new Task {
   name = "check:all"
-  description = "fmt + clippy + test + fitness (hooks run these in parallel; this task is the sequential local gate)"
-  deps { checkFmt; checkClippy; checkTest; checkFitness }
+  description = "fmt + clippy + test + fitness in parallel; writes .claude/.verify-state.json to unblock git push"
+  cmd = "bash .claude/hooks/lib/run-checks.sh"
+  inputs {
+    "crates/**/*.rs"
+    "crates/**/Cargo.toml"
+    "Cargo.toml"
+    "Cargo.lock"
+    ".claude/hooks/lib/fitness.sh"
+    ".claude/hooks/lib/common.sh"
+    ".claude/hooks/lib/run-checks.sh"
+  }
 }
 
 local bench = new Task {

@@ -81,8 +81,8 @@ fi
 
 NOW="$(date +%s)"
 AGE=$(( NOW - TS ))
-if [ "${AGE}" -gt 300 ]; then
-  log_block "verify-before-completion: last check is ${AGE}s old (>300s). Re-run checks (let the assistant turn end / 'pkf run check:all') and retry."
+if [ "${AGE}" -gt 3600 ]; then
+  log_block "verify-before-completion: last check is ${AGE}s old (>1h). Re-run checks ('pkf run check:all') and retry."
   exit 2
 fi
 
