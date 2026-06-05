@@ -56,7 +56,7 @@ keyring   = "2.3.3"
 rpassword = "7.5.4"
 tracing                = "0.1.41"
 tracing-subscriber     = { version = "0.3.19", features = ["env-filter", "json"] }
-toml                   = "0.8.22"
+toml                   = "0.9.6"
 criterion              = { version = "0.8", features = ["async_tokio"] }
 
 [profile.release]
