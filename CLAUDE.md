@@ -30,7 +30,7 @@ references/context7/       Context7 (Upstash) のソース。 比較・参考用
 
 | Layer | crate | 内部 mod (`src/` 配下) | 責務 |
 |---|---|---|---|
-| Presentation | `polydocs-presentation` | `cli/` / `mcp/` (`[[bin]]` × 2) | CLI (clap derive、11 subcommand + serve) と MCP server (rmcp 1.7.0、stdio transport) |
+| Presentation | `polydocs-presentation` | `cli/` / `mcp/` (`[[bin]]` × 2) | CLI (clap derive、12 subcommand + serve) と MCP server (rmcp 1.7.0、stdio transport) |
 | UseCase | `polydocs-use-case` | — | use case 実装 + preset registry loader + validator |
 | **Domain** | `polydocs-domain` | `entity/` / `value_object/` / `port/` / `service/` | **全 trait + Entity + 値オブジェクト + 純粋ロジック impl** |
 | Infrastructure | `polydocs-infrastructure` | `dal/` / `parsers/` / `embed/` / `git/` | SqliteVecStore / SqliteDocStore (rusqlite + sqlite-vec) / md/mdx/rst/adoc/lhs の 5 形式 parser / candle + all-MiniLM-L6-v2 (384 dim) / git2 + sparse checkout + blame cache |

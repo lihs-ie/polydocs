@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::{
     DocStore, DocStoreError, DocumentIdentifier, Embedder, EmbedderError, LibraryIdentifier,
-    VectorStore, VectorStoreError,
+    QueryExpansionService, VectorStore, VectorStoreError,
 };
 
 mod warnings;
@@ -122,7 +122,11 @@ where
         limit: usize,
     ) -> Result<Vec<ScoredDocument>, HybridSearchError> {
         let search_limit = limit.saturating_mul(2);
-        let keyword = self.doc_store.fts5_search(query, library, search_limit);
+        // Expand synonyms/acronyms only on the FTS5 keyword branch; embeddings
+        // already capture the semantic equivalence, so the vector path uses the
+        // raw query.
+        let expanded = QueryExpansionService::expand_query(query);
+        let keyword = self.doc_store.fts5_search(&expanded, library, search_limit);
         let semantic = async {
             let embedding = self.embedder.embed(query).await?;
             self.vector_store
@@ -154,8 +158,11 @@ where
         library: Option<&LibraryIdentifier>,
         limit: usize,
     ) -> Result<Vec<ScoredDocument>, HybridSearchError> {
+        let expanded = QueryExpansionService::expand_query(query);
         Ok(self.rrf.fuse(
-            self.doc_store.fts5_search(query, library, limit).await?,
+            self.doc_store
+                .fts5_search(&expanded, library, limit)
+                .await?,
             vec![],
             limit,
         ))

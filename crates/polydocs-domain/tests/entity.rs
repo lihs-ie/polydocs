@@ -107,6 +107,8 @@ fn chunk_new_keeps_chunk_metadata() {
         40,
         Title::new("Parser").unwrap(),
         signatures.clone(),
+        None,
+        false,
     );
 
     assert_eq!(chunk.chunk_index, 7);

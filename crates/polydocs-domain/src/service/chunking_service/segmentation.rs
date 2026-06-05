@@ -132,6 +132,10 @@ pub(super) fn build_chunk(
         lines.last().map(|line| line.number).unwrap_or(1),
         Title::new(title)?,
         chunk_signatures,
+        // Prose chunks carry no language and are never marked as code; code is
+        // emitted as standalone chunks by `ChunkingService` (Phase 2).
+        None,
+        false,
     ))
 }
 

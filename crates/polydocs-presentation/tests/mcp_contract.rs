@@ -117,6 +117,23 @@ fn search_output_schema_advertises_doc_id() {
     );
     assert_eq!(chunk_result["properties"]["doc_id"]["type"], "integer");
     assert_eq!(chunk_result["properties"]["doc_id"]["minimum"], 1);
+
+    // Snippet-centric retrieval: the chunk_result schema advertises the
+    // language and is_code fields (kept out of `required` for backward
+    // compatibility) so an agent can prefer language-matched code snippets.
+    assert_eq!(
+        chunk_result["properties"]["is_code"]["type"], "boolean",
+        "search chunk_result schema must advertise an is_code boolean"
+    );
+    assert_eq!(
+        chunk_result["properties"]["language"]["type"],
+        json!(["string", "null"]),
+        "search chunk_result schema must advertise a nullable language"
+    );
+    assert!(
+        !required.contains(&json!("is_code")) && !required.contains(&json!("language")),
+        "language / is_code must stay optional for backward compatibility"
+    );
 }
 
 #[test]

@@ -289,6 +289,8 @@ fn build_result_item(
             .iter()
             .map(|sig| sig.as_str().to_string())
             .collect(),
+        language: document.language.clone(),
+        is_code: document.is_code,
         score,
     }
 }
@@ -534,6 +536,10 @@ mod integration_tests {
         );
         assert_eq!(item.staleness_band, "fresh");
         assert_eq!(item.function_signatures, vec!["fn foo()"]);
+        // The test helper builds the document with entity defaults, so the
+        // snippet-centric fields surface as None / false.
+        assert_eq!(item.language, None);
+        assert!(!item.is_code);
     }
 
     #[tokio::test]

@@ -13,7 +13,7 @@ author: lihs
 
 ### 1.1 目的
 
-本文書は polydocs の外部インターフェース全体を定義する。MCP tools 3 件 (JSON Schema 形式) および CLI サブコマンド 11 件 + `serve` のシグネチャ・入出力スキーマ・エラーコード体系・安定性宣言を記述し、実装者・コントリビューター・エディタプラグイン開発者が単一文書で API の全貌を把握できることを目的とする。
+本文書は polydocs の外部インターフェース全体を定義する。MCP tools 3 件 (JSON Schema 形式) および CLI サブコマンド 12 件 + `serve` のシグネチャ・入出力スキーマ・エラーコード体系・安定性宣言を記述し、実装者・コントリビューター・エディタプラグイン開発者が単一文書で API の全貌を把握できることを目的とする。
 
 ### 1.2 設計判断台帳 v3 との対応
 
@@ -41,7 +41,7 @@ author: lihs
 | 区分 | 件数 | 安定性 | トランスポート |
 |---|---|---|---|
 | MCP tools | 3 | Stable | stdio JSON-RPC (rmcp 1.7.0) |
-| CLI サブコマンド | 11 + serve | Stable / Experimental 混在 | OS process |
+| CLI サブコマンド | 12 + serve | Stable / Experimental 混在 | OS process |
 
 ### 2.2 MCP server 起動フロー
 
@@ -84,6 +84,12 @@ sequenceDiagram
 - **トランスポート**: stdio JSON-RPC 2.0
 - **tools/list** で以下 3 件が返る
 - `--experimental-*` フラグ付きの機能は MCP 経由では未提供 (Stable のみ)
+
+### 3.1.1 MCP tool surface (why outdated is CLI-only)
+
+MCP server が公開するのは offline read-only retrieval tool 3 件 (`search` / `read` / `list_libraries`) のみに限定する。`add` / `sync` / `outdated` のような network-bound・mutating な maintenance command は意図的に CLI 専用とし、MCP tool としては公開しない (これにより MCP の read 経路は network に一切触れない offline-first を保てる)。
+
+agent は staleness を `list_libraries` の `commits_behind` フィールドで観測する。この値は `polydocs outdated` (CLI) が remote HEAD と突き合わせて永続化したものであり、`list_libraries` 自体は DB に保存済みの値を返すだけで network に触れない。鮮度が古いと判明した場合に再取得 (`add` / `sync` / `outdated`) を実行するのは人間または CLI 経由のオペレーションであり、MCP read 経路の責務外とする。
 
 ### 3.2 API-001: search
 
@@ -160,6 +166,8 @@ sequenceDiagram
           },
           "is_latest":      { "type": "boolean", "description": "HEAD と同一 commit の chunk か" },
           "commits_behind": { "type": "integer", "minimum": 0 },
+          "language":       { "type": ["string", "null"], "description": "code block chunk の場合、その fence のソース言語 (例 rust / python)。prose chunk は null" },
+          "is_code":        { "type": "boolean", "description": "code block chunk なら true、prose chunk なら false" },
           "function_signatures": {
             "type": "array",
             "items": { "type": "string" },
@@ -174,6 +182,8 @@ sequenceDiagram
 ```
 
 > `is_latest` / `commits_behind` は `polydocs outdated` の remote チェック (および sync 後) によって更新される。remote チェックを一度も実行していない間は `commits_behind = 0` / `is_latest = 最終 sync 時点で latest` を返す (これらの read 系経路は network に触れない)。
+
+> code block は prose chunk とは別個の独立した chunk として index される。code block 由来の chunk は `is_code = true` を持ち、その fence のソース言語を `language` に保持する (prose chunk は `is_code = false` / `language = null`)。
 
 #### 呼び出し例
 
@@ -253,6 +263,8 @@ sequenceDiagram
     "staleness_band": { "type": "string", "enum": ["fresh", "recent", "stale", "outdated"] },
     "is_latest":      { "type": "boolean" },
     "commits_behind": { "type": "integer", "minimum": 0 },
+    "language":       { "type": ["string", "null"], "description": "ドキュメントの主たるソース言語 (code 中心ドキュメントの場合)。prose 主体なら null" },
+    "is_code":        { "type": "boolean", "description": "ドキュメントが code block 主体か" },
     "chunk_count":    { "type": "integer", "minimum": 1 }
   }
 }
@@ -708,6 +720,7 @@ polydocs 1.0.0 (commit: a1b89eb, rmcp: 1.7.0, schema_version: 1)
 | API-019 | `polydocs trust` | DD-110 | サブコマンド | Stable |
 | API-020 | `polydocs serve` | DD-101/DD-104/DD-111 | — | Stable |
 | API-021 | `polydocs auth` | — | サブコマンド | Stable |
+| API-022 | `polydocs outdated` | DD-105 | — | Stable |
 
 ---
 

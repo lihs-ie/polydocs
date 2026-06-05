@@ -67,9 +67,9 @@ impl DocStore for SqliteDocStore {
             .query_row(
                 "INSERT INTO documents (
                     library, path, chunk_index, title, content, url, line_start, line_end,
-                    last_updated, function_signatures
+                    last_updated, function_signatures, language, is_code
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(library, path, chunk_index) DO UPDATE SET
                     title = excluded.title,
                     content = excluded.content,
@@ -77,7 +77,9 @@ impl DocStore for SqliteDocStore {
                     line_start = excluded.line_start,
                     line_end = excluded.line_end,
                     last_updated = excluded.last_updated,
-                    function_signatures = excluded.function_signatures
+                    function_signatures = excluded.function_signatures,
+                    language = excluded.language,
+                    is_code = excluded.is_code
                  RETURNING id",
                 params![
                     document.library.as_str(),
@@ -90,6 +92,8 @@ impl DocStore for SqliteDocStore {
                     i64::from(document.line_end),
                     document.last_updated.to_rfc3339(),
                     signatures,
+                    document.language.as_deref(),
+                    i64::from(document.is_code),
                 ],
                 |row| row.get::<_, i64>(0),
             )
@@ -204,7 +208,8 @@ impl DocStore for SqliteDocStore {
             "WITH requested(ord, id) AS (VALUES {values})
              SELECT
                 d.id, d.library, d.path, d.chunk_index, d.title, d.content, d.url,
-                d.line_start, d.line_end, d.last_updated, d.function_signatures
+                d.line_start, d.line_end, d.last_updated, d.function_signatures,
+                d.language, d.is_code
              FROM requested r
              JOIN documents d ON d.id = r.id
              ORDER BY r.ord"
@@ -662,9 +667,11 @@ fn document_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Documen
     let line_end = row.get::<_, i64>(8)?;
     let last_updated = row.get::<_, String>(9)?;
     let signatures = row.get::<_, Option<String>>(10)?;
+    let language = row.get::<_, Option<String>>(11)?;
+    let is_code = row.get::<_, i64>(12)?;
 
     Ok((|| {
-        Ok(Document::new(
+        let mut document = Document::new(
             DocumentIdentifier::from(identifier),
             LibraryIdentifier::new(library).map_err(corruption_from_validation)?,
             DocsPath::new(path).map_err(corruption_from_validation)?,
@@ -677,7 +684,12 @@ fn document_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Documen
             parse_time(&last_updated)?,
             decode_function_signatures(signatures.as_deref())?,
             None,
-        ))
+        );
+        // `Document::new` defaults `language`/`is_code` to keep its signature
+        // stable; the persisted snippet metadata is the source of truth on read.
+        document.language = language;
+        document.is_code = is_code != 0;
+        Ok(document)
     })())
 }
 

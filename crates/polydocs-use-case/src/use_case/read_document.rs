@@ -122,6 +122,8 @@ where
                 .iter()
                 .map(|sig| sig.as_str().to_string())
                 .collect(),
+            language: document.language.clone(),
+            is_code: document.is_code,
             chunk_count,
         })
     }
@@ -234,6 +236,8 @@ where
             is_latest: staleness_info.is_latest,
             commits_behind: staleness_info.commits_behind,
             function_signatures,
+            language: head.language.clone(),
+            is_code: head.is_code,
             chunk_count,
         })
     }
@@ -416,6 +420,10 @@ mod tests {
         assert_eq!(output.function_signatures, vec!["fn read()"]);
         assert_eq!(output.staleness_band, "fresh");
         assert_eq!(output.chunk_count, 3);
+        // The test helper constructs the document with the entity defaults, so
+        // the snippet-centric fields surface as None / false.
+        assert_eq!(output.language, None);
+        assert!(!output.is_code);
     }
 
     #[tokio::test]
@@ -473,6 +481,10 @@ mod tests {
         assert_eq!(output.library, "tokio");
         assert_eq!(output.chunk_index, 0);
         assert_eq!(output.chunk_count, 1);
+        // The full-document path surfaces the head document's snippet fields,
+        // which default to None / false from the test helper.
+        assert_eq!(output.language, None);
+        assert!(!output.is_code);
     }
 
     #[tokio::test]

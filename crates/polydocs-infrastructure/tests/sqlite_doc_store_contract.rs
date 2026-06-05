@@ -253,6 +253,48 @@ async fn document_methods_upsert_fetch_search_and_delete_by_path() {
 }
 
 #[tokio::test]
+async fn document_round_trips_code_snippet_language_and_is_code() {
+    // Snippet-centric retrieval (V009): a code snippet Document must persist its
+    // `language` and `is_code` flag and restore them verbatim on fetch, while a
+    // prose Document round-trips as language=None / is_code=false.
+    let (_dir, store) = store();
+    store.upsert_library(&library("nextjs")).await.unwrap();
+
+    let mut snippet = document("nextjs", "docs/snippet.md", 0, "fn main() {}");
+    snippet.language = Some("rust".to_string());
+    snippet.is_code = true;
+    let snippet_id = store.upsert_document(&snippet).await.unwrap();
+
+    let prose = document("nextjs", "docs/snippet.md", 1, "Some prose about routing.");
+    let prose_id = store.upsert_document(&prose).await.unwrap();
+
+    let fetched = store
+        .fetch_documents(&[snippet_id, prose_id])
+        .await
+        .unwrap();
+    assert_eq!(fetched.len(), 2);
+
+    let fetched_snippet = &fetched[0];
+    assert_eq!(fetched_snippet.language.as_deref(), Some("rust"));
+    assert!(fetched_snippet.is_code);
+
+    let fetched_prose = &fetched[1];
+    assert_eq!(fetched_prose.language, None);
+    assert!(!fetched_prose.is_code);
+
+    // An upsert that flips the snippet back to prose must overwrite the persisted
+    // metadata, exercising the ON CONFLICT update of `language`/`is_code`.
+    let mut downgraded = document("nextjs", "docs/snippet.md", 0, "fn main() {}");
+    downgraded.language = None;
+    downgraded.is_code = false;
+    let downgraded_id = store.upsert_document(&downgraded).await.unwrap();
+    assert_eq!(downgraded_id, snippet_id);
+    let refetched = store.fetch_documents(&[snippet_id]).await.unwrap();
+    assert_eq!(refetched[0].language, None);
+    assert!(!refetched[0].is_code);
+}
+
+#[tokio::test]
 async fn fts5_search_treats_symbol_query_as_phrase_without_error() {
     let (_dir, store) = store();
     store.upsert_library(&library("nextjs")).await.unwrap();

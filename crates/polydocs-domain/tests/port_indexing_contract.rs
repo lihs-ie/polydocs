@@ -103,6 +103,8 @@ impl Chunker for FakeChunker {
             1,
             Title::new(document.title.clone().unwrap_or_default()).unwrap(),
             Vec::new(),
+            None,
+            false,
         )])
     }
 }

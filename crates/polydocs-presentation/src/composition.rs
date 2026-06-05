@@ -478,6 +478,8 @@ impl McpBackend for RealMcpBackend {
                     "is_latest": result.is_latest,
                     "commits_behind": result.commits_behind,
                     "function_signatures": result.function_signatures,
+                    "language": result.language,
+                    "is_code": result.is_code,
                     "score": result.score,
                 })
             })
@@ -530,6 +532,8 @@ impl McpBackend for RealMcpBackend {
             "commits_behind": output.commits_behind,
             "chunk_count": output.chunk_count,
             "function_signatures": output.function_signatures,
+            "language": output.language,
+            "is_code": output.is_code,
         }))
     }
 

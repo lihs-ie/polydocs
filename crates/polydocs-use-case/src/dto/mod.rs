@@ -50,6 +50,13 @@ pub struct SearchResultItem {
     pub is_latest: bool,
     pub commits_behind: u64,
     pub function_signatures: Vec<String>,
+    /// Detected source language of the document (e.g. "rust", "python"), or
+    /// `None` when the parser could not classify it. Surfaced so an agent can
+    /// prefer language-matched snippets.
+    pub language: Option<String>,
+    /// `true` when the chunk is primarily a code block rather than prose, so an
+    /// agent can favour copy-pasteable snippets.
+    pub is_code: bool,
     pub score: f64,
 }
 
@@ -399,6 +406,11 @@ pub struct ReadDocumentOutput {
     pub is_latest: bool,
     pub commits_behind: u64,
     pub function_signatures: Vec<String>,
+    /// Detected source language of the document (e.g. "rust", "python"), or
+    /// `None` when the parser could not classify it.
+    pub language: Option<String>,
+    /// `true` when the document is primarily a code block rather than prose.
+    pub is_code: bool,
     /// Total number of chunks for this document's file path in this library.
     pub chunk_count: u64,
 }

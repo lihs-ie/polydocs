@@ -1143,6 +1143,8 @@ mod build_documents_with_embed_tests {
                 5,
                 Title::new("First").unwrap(),
                 vec![],
+                None,
+                false,
             ),
             Chunk::new(
                 1,
@@ -1151,6 +1153,8 @@ mod build_documents_with_embed_tests {
                 10,
                 Title::new("Second").unwrap(),
                 vec![],
+                None,
+                false,
             ),
         ];
         let chunks_per_file = vec![(file_path, chunks)];

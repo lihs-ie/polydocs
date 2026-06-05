@@ -875,6 +875,8 @@ mod build_documents_with_embed_tests {
             5,
             Title::new("Only").unwrap(),
             vec![],
+            None,
+            false,
         )];
         let chunks_per_file = vec![(file_path, chunks)];
         let library_identifier = LibraryIdentifier::new("tokio").unwrap();

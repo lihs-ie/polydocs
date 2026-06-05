@@ -13,7 +13,7 @@ use crate::dal::migrations::{
     V001_INIT, V002_METRICS_EVENT_TYPE_EXPAND, V003_LIBRARY_DISPLAY_NAME,
     V004_DOCUMENTS_VEC_DELETE_TRIGGER, V005_DOCUMENTS_LIBRARY_PATH_INDEX,
     V006_LIBRARY_DESCRIPTION_KEYWORDS, V007_DOCUMENTS_FTS_FUNCTION_SIGNATURES,
-    V008_LIBRARY_STALENESS,
+    V008_LIBRARY_STALENESS, V009_CHUNK_LANGUAGE_PRESERVE,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -141,6 +141,7 @@ fn run_migrations(conn: &mut Connection) -> std::result::Result<(), rusqlite_mig
         M::up(V006_LIBRARY_DESCRIPTION_KEYWORDS),
         M::up(V007_DOCUMENTS_FTS_FUNCTION_SIGNATURES),
         M::up(V008_LIBRARY_STALENESS),
+        M::up(V009_CHUNK_LANGUAGE_PRESERVE),
     ])
     .to_latest(conn)
 }
@@ -211,7 +212,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
 
         for table in [
             "libraries",

@@ -138,7 +138,9 @@ fn read_output_schema() -> Value {
             "function_signatures": {
                 "type": "array",
                 "items": { "type": "string" }
-            }
+            },
+            "language": { "type": ["string", "null"] },
+            "is_code": { "type": "boolean" }
         }
     })
 }
@@ -204,6 +206,8 @@ fn chunk_result_schema() -> Value {
                 "type": "array",
                 "items": { "type": "string" }
             },
+            "language": { "type": ["string", "null"] },
+            "is_code": { "type": "boolean" },
             "score": { "type": "number" }
         }
     })

@@ -19,6 +19,15 @@ pub struct Document {
     pub last_updated: DateTime<Utc>,
     pub function_signatures: Vec<FunctionSignature>,
     pub embedding: Option<Embedding>,
+    /// Source language carried from the originating [`crate::Chunk`] when the
+    /// document is a code snippet. `None` for prose and for code without a
+    /// fence language tag. Defaulted in [`Document::new`]; set via field
+    /// assignment at the chunk -> document conversion site.
+    pub language: Option<String>,
+    /// `true` when this document is a standalone code snippet. Defaulted to
+    /// `false` in [`Document::new`]; set via field assignment at the chunk ->
+    /// document conversion site.
+    pub is_code: bool,
 }
 
 impl Document {
@@ -50,6 +59,8 @@ impl Document {
             last_updated,
             function_signatures,
             embedding,
+            language: None,
+            is_code: false,
         }
     }
 }
