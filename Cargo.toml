@@ -1,0 +1,94 @@
+[workspace]
+resolver = "3"
+members  = ["crates/*"]
+
+[workspace.package]
+edition      = "2024"
+license      = "MIT OR Apache-2.0"
+rust-version = "1.88"
+repository   = "https://github.com/lihs-ie/polydocs"
+publish      = false       # internal workspace crates; the binary is shipped via release artifacts
+
+[workspace.dependencies]
+# --- ADR-002 §2 allow-list: usable inside polydocs-domain ----------------------
+serde       = { version = "=1.0.221", features = ["derive"] } # swc_common 12.0.1 expects serde::__private
+serde_json  = "1.0.150"
+thiserror   = "2.0.18"
+async-trait = "0.1.89"
+tokio       = { version = "1.52.3", features = ["rt", "macros", "sync"] }
+mockall     = "0.12.1"
+url         = "2.5.8"
+chrono      = { version = "0.4.44", features = ["serde"] }
+
+# --- Infrastructure-only crates (forbidden inside polydocs-domain) -------------
+bytemuck       = "1.25.0"
+rusqlite       = { version = "0.39.0", features = ["bundled"] }  # 0.40.0 needs nightly (cfg_select!)
+rusqlite_migration = "2.5.0"
+sqlite-vec     = "=0.1.9"              # ADR-003 strict pin (stable default; alpha tarball was broken)
+pulldown-cmark = "0.13.4"
+mdxjs          = "1.0.4"
+markdown       = "1.0.0"
+git2           = { version = "0.21.0", features = ["https"] }
+lru            = "0.18.0"
+candle-core    = "0.10.2"
+tokenizers     = "0.23.1"
+reqwest        = { version = "0.12.15", default-features = false, features = ["rustls-tls", "stream", "json"] }
+sha2           = "0.10.9"
+hex            = "0.4.3"
+serde_yaml_ng  = "0.10.0"
+include_dir    = "0.7.4"
+strsim         = "0.11"               # fuzzy library/preset name matching (use-case + infrastructure only; NEVER polydocs-domain)
+validator      = { version = "0.20.0", features = ["derive"] }
+tree-sitter    = "0.26.9"
+tree-sitter-rust       = "0.24.2"
+tree-sitter-typescript = "0.23.2"
+rst_parser             = "0.4.2"
+document_tree          = "0.4.2"
+quick-xml              = "0.40.1"
+which                  = "8.0.2"
+
+# --- Presentation-only ---------------------------------------------------------
+clap      = { version = "4.6.1", features = ["derive"] }
+rmcp      = { version = "=1.7.0", features = ["transport-io"] }
+tempfile  = "3.23.0"
+proptest  = "1.11.0"
+keyring   = "2.3.3"
+rpassword = "7.5.4"
+tracing                = "0.1.41"
+tracing-subscriber     = { version = "0.3.19", features = ["env-filter", "json"] }
+toml                   = "0.8.22"
+criterion              = { version = "0.8", features = ["async_tokio"] }
+
+[profile.release]
+lto           = "thin"
+codegen-units = 1
+strip         = "symbols"
+
+# ---------------------------------------------------------------------------
+# cargo-dist release pipeline (INF-007, §5.2)
+# ---------------------------------------------------------------------------
+[workspace.metadata.dist]
+# cargo-dist version used to generate the release workflow
+cargo-dist-version = "0.24.0"
+
+# 5 platform targets (INF-008): native GHA runners, no cross-compile (ADR-013)
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+]
+
+# Create a GitHub Release for each tag
+github-release = true
+
+# Publish to crates.io on release
+publish-jobs = ["cargo"]
+
+# Homebrew tap: lihs-ie/homebrew-polydocs (INF-012)
+tap = "lihs-ie/homebrew-polydocs"
+formula = "polydocs"
+
+# Ship the updater binary so users can self-update
+install-updater = true

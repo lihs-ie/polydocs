@@ -1,0 +1,150 @@
+name: Preset Validate (Weekly)
+
+# REQ-004: 100 presets in 60 seconds — verified weekly
+# RISK-007 mitigation: detect stale preset paths and auto-file GitHub Issues
+
+on:
+  schedule:
+    # Every Sunday at 03:00 UTC (offset from nightly 02:00 UTC to avoid runner contention)
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  preset-validate:
+    name: preset-validate --all
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build polydocs binary
+        run: cargo build --release --bin polydocs
+
+      - name: Run preset-validate --all
+        id: validate
+        # continue-on-error so subsequent steps (issue filing, artifact upload) always run
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          START=$(date +%s)
+          ./target/release/polydocs preset-validate --all 2>&1 | tee /tmp/validate-output.txt
+          END=$(date +%s)
+          ELAPSED=$((END - START))
+          echo "elapsed_seconds=${ELAPSED}" >> "$GITHUB_OUTPUT"
+
+          # REQ-004: 100 presets must complete within 60 seconds
+          if [ "${ELAPSED}" -gt 60 ]; then
+            echo "::error::preset-validate --all took ${ELAPSED}s, exceeding the 60-second REQ-004 limit"
+            exit 1
+          fi
+        env:
+          # Authenticated token for ValidatePresetsUseCase GitHub API calls
+          # Authenticated rate limit: 5000 req/h vs 60 req/h unauthenticated
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Parse validate output
+        id: parse
+        if: always()
+        run: |
+          if [ ! -f /tmp/validate-output.txt ]; then
+            echo "warn_count=0" >> "$GITHUB_OUTPUT"
+            {
+              echo "stale_presets<<STALE_EOF"
+              echo ""
+              echo "STALE_EOF"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Detect stale presets: lines emitted as [WARN] by ValidatePresetsUseCase
+          WARN_COUNT=$(grep -c '\[WARN\]' /tmp/validate-output.txt || echo "0")
+          echo "warn_count=${WARN_COUNT}" >> "$GITHUB_OUTPUT"
+
+          # Capture stale preset lines for the issue body (multi-line safe)
+          {
+            echo "stale_presets<<STALE_EOF"
+            grep '\[WARN\]' /tmp/validate-output.txt || true
+            echo "STALE_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Ensure preset-stale label exists
+        if: ${{ always() && steps.parse.outputs.warn_count != '0' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Create the label if it does not exist; ignore error if it already does
+          gh label create "preset-stale" \
+            --description "Preset registry path is stale (RISK-007)" \
+            --color "e4e669" 2>/dev/null || true
+
+      - name: Report stale presets — open or update GitHub Issue
+        if: ${{ always() && steps.parse.outputs.warn_count != '0' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WARN_COUNT: ${{ steps.parse.outputs.warn_count }}
+          STALE_PRESETS: ${{ steps.parse.outputs.stale_presets }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TODAY: ${{ github.run_started_at }}
+        run: |
+          LABEL="preset-stale"
+
+          # Check for an existing open issue with the label (avoid duplicate creation per MEDIUM-7)
+          EXISTING_ISSUE=$(gh issue list \
+            --label "${LABEL}" \
+            --state open \
+            --json number \
+            --jq '.[0].number' 2>/dev/null || echo "")
+
+          BODY="## Stale preset paths detected
+
+**Run**: ${RUN_URL}
+**Date**: ${TODAY}
+**Stale preset count**: ${WARN_COUNT}
+
+### Affected presets
+
+\`\`\`
+${STALE_PRESETS}
+\`\`\`
+
+### Next steps
+
+1. Check each stale preset's \`docs_path\` and \`branch\` against the upstream repository.
+2. Update \`polydocs-use-case/src/preset/registry.rs\` (or the embedded preset TOML) with the correct paths.
+3. Re-run \`polydocs preset-validate --all\` locally to confirm 0 WARN and ≤ 60 s total.
+4. Open a PR with \`fix(use-case): update stale preset paths\` and close this issue.
+
+> Auto-filed by the **Preset Validate** weekly CI (RISK-007 mitigation).
+> If a \`preset-stale\` issue is already open, this run adds a comment instead of opening a duplicate."
+
+          if [ -n "${EXISTING_ISSUE}" ]; then
+            echo "Existing open issue #${EXISTING_ISSUE} found — appending comment."
+            gh issue comment "${EXISTING_ISSUE}" --body "${BODY}"
+          else
+            echo "No open preset-stale issue — creating new issue."
+            gh issue create \
+              --title "Stale preset paths detected ($(date -u '+%Y-%m-%d'))" \
+              --body "${BODY}" \
+              --label "${LABEL}"
+          fi
+
+      - name: Upload validate output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: preset-validate-output-${{ github.run_id }}
+          path: /tmp/validate-output.txt
+          retention-days: 30

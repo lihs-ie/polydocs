@@ -1,0 +1,18 @@
+identifier: gorm
+name: GORM
+repo: https://github.com/go-gorm/gorm.io
+branch: master
+docs_path: pages/docs
+base_url: https://gorm.io/docs/
+extensions:
+  - md
+description: The fantastic ORM library for Golang — developer-friendly database access with models, queries, associations, and migrations.
+keywords:
+  - go
+  - golang
+  - orm
+  - database
+  - sql
+  - migrations
+  - associations
+  - query-builder

@@ -1,0 +1,18 @@
+identifier: moonbit
+name: MoonBit
+repo: https://github.com/moonbitlang/moonbit-docs
+branch: main
+docs_path: next
+base_url: https://docs.moonbitlang.com/en/latest/
+extensions:
+  - md
+description: MoonBit is a Wasm-first, end-to-end programming language toolchain for cloud and edge computing.
+keywords:
+  - moonbit
+  - webassembly
+  - wasm
+  - programming-language
+  - cloud
+  - edge-computing
+  - compiler
+  - moon-build

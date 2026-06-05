@@ -1,0 +1,19 @@
+identifier: gin
+name: Gin
+repo: https://github.com/gin-gonic/website
+branch: master
+docs_path: src/content/docs/en
+base_url: https://gin-gonic.com/en/docs/
+extensions:
+  - md
+  - mdx
+description: Gin is a high-performance HTTP web framework for Go for building REST APIs, web apps, and microservices.
+keywords:
+  - go
+  - golang
+  - web-framework
+  - http
+  - rest-api
+  - microservices
+  - httprouter
+  - middleware

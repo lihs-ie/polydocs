@@ -1,0 +1,36 @@
+# cargo-audit configuration for polydocs
+#
+# Ref: security-design.md §7.1 (SEC-011), infrastructure-design.md §8.3 (INF-015)
+#
+# Policy:
+#   - CI fails on any advisory at Warning level or above (--deny warnings in CI)
+#   - Ignored advisories MUST include a reason comment and a tracking issue link
+#   - RUSTSEC-YYYY-XXXX entries in [advisories.ignore] expire when the upstream
+#     dependency is updated or a workaround is applied
+#
+# RISK-005 (GPL contamination): license compliance is enforced by cargo-deny
+# (deny.toml) separately. cargo-audit covers CVE / vulnerability advisories only.
+
+[advisories]
+# Format:
+#   ignore = [
+#     { id = "RUSTSEC-YYYY-XXXX", reason = "..." }
+#   ]
+#
+# Currently no ignored advisories. Add entries here only after review and with
+# a GitHub Issue link. Example:
+#
+#   ignore = [
+#     { id = "RUSTSEC-2024-0001", reason = "Only affects Windows; polydocs does not use the vulnerable code path. Tracking: https://github.com/lihs-ie/polydocs/issues/NNN" }
+#   ]
+ignore = []
+
+[output]
+# Emit JSON-formatted output when running in CI so the log is machine-readable.
+# Override locally with `cargo audit --format terminal` for human-friendly output.
+# format = "json"
+
+# deny: which advisory types cause a non-zero exit code.
+# "warnings" covers unmaintained / unsound / notice in addition to
+# vulnerabilities, matching the --deny warnings flag used in the workflow.
+deny = ["warnings"]

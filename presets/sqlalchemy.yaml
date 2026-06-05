@@ -1,0 +1,18 @@
+identifier: sqlalchemy
+name: SQLAlchemy
+repo: https://github.com/sqlalchemy/sqlalchemy
+branch: main
+docs_path: doc/build
+base_url: https://docs.sqlalchemy.org/
+extensions:
+  - rst
+description: The Python SQL toolkit and Object Relational Mapper (ORM) for full-featured database access.
+keywords:
+  - python
+  - orm
+  - sql
+  - database
+  - sqlalchemy
+  - object-relational-mapper
+  - sql-toolkit
+  - data-access

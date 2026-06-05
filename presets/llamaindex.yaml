@@ -1,0 +1,19 @@
+identifier: llamaindex
+name: LlamaIndex
+repo: https://github.com/run-llama/llama_index
+branch: main
+docs_path: docs/src/content/docs/framework
+base_url: https://developers.llamaindex.ai/python/framework/
+extensions:
+  - md
+  - mdx
+description: Python data framework for building LLM-powered agents and RAG applications over your data (indexing, retrieval, workflows).
+keywords:
+  - python
+  - llm
+  - rag
+  - agents
+  - retrieval-augmented-generation
+  - vector-database
+  - data-framework
+  - workflows

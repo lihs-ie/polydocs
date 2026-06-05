@@ -1,0 +1,116 @@
+name: Security
+
+# Ref: security-design.md §7.1 (SEC-011 cargo-audit) / §8 (SEC-014 SBOM)
+#      infrastructure-design.md §8.3 (INF-015 nightly cargo-audit)
+#
+# Triggers:
+#   - nightly cron: full audit + SBOM generation
+#   - PR / push to main: audit only (fast feedback, no SBOM upload)
+#   - workflow_dispatch: manual trigger with optional SBOM upload
+
+on:
+  schedule:
+    # 03:42 UTC daily — offset from the main CI cron (03:17) to spread load
+    - cron: "42 3 * * *"
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      generate_sbom:
+        description: "Generate and upload SBOM as workflow artifact"
+        required: false
+        default: "false"
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────────────────
+  # cargo-audit: vulnerability scan (INF-015, SEC-011)
+  # Runs on every trigger. High+ advisories fail the job.
+  # ─────────────────────────────────────────────────────────────────────────────
+  audit:
+    name: cargo-audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      # --deny warnings: any advisory (vulnerability / unmaintained / unsound /
+      # notice) at Warning level or above causes a non-zero exit → job fails.
+      # Specific advisories can be suppressed in audit.toml with a required
+      # reason comment and tracking issue link (security-design.md §7.1).
+      - name: Run cargo audit
+        run: cargo audit --deny warnings
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # cargo-deny: license / source / duplicate check (deny.toml)
+  # Complements cargo-audit — covers RISK-005 GPL contamination.
+  # ─────────────────────────────────────────────────────────────────────────────
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run cargo deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: --all-features
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # SBOM generation (SEC-014, INF-009)
+  # Runs only on nightly cron or explicit manual dispatch.
+  # On release, the release workflow uploads the SBOM to GitHub Releases.
+  # This job uploads it as a workflow artifact for traceability.
+  # ─────────────────────────────────────────────────────────────────────────────
+  sbom:
+    name: Generate SBOM (CycloneDX 1.5)
+    runs-on: ubuntu-24.04
+    # Run on nightly schedule or when manually triggered with generate_sbom=true
+    if: |
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.generate_sbom == 'true')
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-cyclonedx
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-cyclonedx
+
+      # Generates a CycloneDX 1.5 JSON SBOM.
+      # Output: polydocs.cdx.json (workspace-level; cargo-cyclonedx default name)
+      # The release workflow renames it to polydocs-v${VERSION}.sbom.cdx.json
+      # before attaching to GitHub Releases (security-design.md §8.1).
+      - name: Generate SBOM
+        run: cargo cyclonedx --format json --all
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-cdx-json
+          path: "*.cdx.json"
+          retention-days: 30

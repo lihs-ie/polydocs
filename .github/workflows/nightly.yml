@@ -1,0 +1,271 @@
+name: Nightly
+
+# INF-002: nightly matrix (5 platform × 3 Rust = 15 jobs max, plus sequential steps)
+on:
+  schedule:
+    - cron: "0 2 * * *"   # 02:00 UTC daily
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write     # auto-create GitHub Issues on failure
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # INF-002: nightly matrix — 5 platform × 3 Rust versions (15 jobs)
+  # ---------------------------------------------------------------------------
+  matrix:
+    name: nightly (${{ matrix.label }}, ${{ matrix.rust }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux x86_64 × 3 Rust
+          - label: linux-x86_64
+            runner: ubuntu-24.04
+            rust: stable
+          - label: linux-x86_64
+            runner: ubuntu-24.04
+            rust: stable-1   # previous stable
+          - label: linux-x86_64
+            runner: ubuntu-24.04
+            rust: "1.88"     # MSRV
+
+          # Linux arm64 × 3 Rust
+          - label: linux-arm64
+            runner: ubuntu-24.04-arm
+            rust: stable
+          - label: linux-arm64
+            runner: ubuntu-24.04-arm
+            rust: stable-1
+          - label: linux-arm64
+            runner: ubuntu-24.04-arm
+            rust: "1.88"
+
+          # macOS x86_64 × 3 Rust
+          - label: macos-x86_64
+            runner: macos-13
+            rust: stable
+          - label: macos-x86_64
+            runner: macos-13
+            rust: stable-1
+          - label: macos-x86_64
+            runner: macos-13
+            rust: "1.88"
+
+          # macOS arm64 × 3 Rust
+          - label: macos-arm64
+            runner: macos-15
+            rust: stable
+          - label: macos-arm64
+            runner: macos-15
+            rust: stable-1
+          - label: macos-arm64
+            runner: macos-15
+            rust: "1.88"
+
+          # Windows x86_64 × 3 Rust
+          - label: windows-x86_64
+            runner: windows-2025
+            rust: stable
+          - label: windows-x86_64
+            runner: windows-2025
+            rust: stable-1
+          - label: windows-x86_64
+            runner: windows-2025
+            rust: "1.88"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-${{ matrix.label }}-${{ matrix.rust }}
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --workspace -- -D warnings
+
+      - name: MSRV check
+        if: matrix.rust == '1.88'
+        run: cargo check --workspace
+
+      - name: Tests
+        run: cargo test --all
+
+  # ---------------------------------------------------------------------------
+  # INF-003: eval harness — runs only after all matrix jobs pass
+  # ---------------------------------------------------------------------------
+  eval:
+    name: Eval harness
+    needs: matrix
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run eval harness
+        run: cargo run --bin polydocs -- eval --format json > eval-results.json
+
+      - name: Upload eval results
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-results-${{ github.run_id }}
+          path: eval-results.json
+          retention-days: 30
+
+      - name: Assert top1 hit rate >= 0.95
+        run: |
+          top1=$(jq '.top1_hit_rate' eval-results.json)
+          python3 -c "assert ${top1} >= 0.95, f'top1={${top1}} < 0.95 — eval regression detected'"
+
+  # ---------------------------------------------------------------------------
+  # INF-015: cargo-audit — security vulnerability scan
+  # ---------------------------------------------------------------------------
+  audit:
+    name: cargo-audit
+    needs: matrix
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Run cargo-audit
+        id: audit
+        run: cargo audit --deny warnings
+        continue-on-error: true
+
+      - name: Create issue on audit failure
+        if: steps.audit.outcome == 'failure'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh issue create \
+            --title "[nightly] cargo-audit detected vulnerabilities ($(date -u +%Y-%m-%d))" \
+            --body "cargo-audit found advisories in the dependency tree. Run \`cargo audit\` locally and update affected dependencies.\n\nWorkflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --label "security"
+
+      - name: Fail if audit failed
+        if: steps.audit.outcome == 'failure'
+        run: exit 1
+
+  # ---------------------------------------------------------------------------
+  # INF-013: sqlite-vec stability watcher
+  # ---------------------------------------------------------------------------
+  sqlite-vec-watcher:
+    name: sqlite-vec stability watcher
+    needs: matrix
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+
+      - name: Check for new stable sqlite-vec releases
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PINNED="0.1.9"
+
+          # cargo search returns semver-sorted output; grab the latest stable
+          LATEST=$(cargo search sqlite-vec --limit 10 \
+            | awk '$1 == "sqlite-vec" {print $3}' \
+            | tr -d '"' \
+            | grep -vE '(alpha|beta|rc)' \
+            | sort -V \
+            | tail -1)
+
+          echo "Pinned: ${PINNED}  |  Latest stable: ${LATEST}"
+
+          if [ -z "${LATEST}" ]; then
+            echo "Could not determine latest stable sqlite-vec version; skipping."
+            exit 0
+          fi
+
+          if [ "${LATEST}" != "${PINNED}" ]; then
+            echo "New stable sqlite-vec available: ${LATEST} (pinned: ${PINNED})"
+            # Check if an open issue already exists
+            EXISTING=$(gh issue list \
+              --state open \
+              --search "sqlite-vec ${LATEST} (stable) in:title" \
+              --json number \
+              --jq 'length')
+
+            if [ "${EXISTING}" = "0" ]; then
+              gh issue create \
+                --title "sqlite-vec ${LATEST} (stable) available — evaluate before unpinning (ADR-003)" \
+                --body "A new **stable** release of sqlite-vec (\`${LATEST}\`) is available. The workspace currently pins \`=${PINNED}\`.\n\nBefore updating:\n1. Run the full test suite with the new version\n2. Run \`polydocs eval\` and confirm \`top1_hit_rate >= 0.95\`\n3. Update ADR-003 if the new version is adopted\n\nSee ADR-003 for the stable version-up trigger criteria.\n\nWorkflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+                --label "dependencies,rust"
+            else
+              echo "Issue for ${LATEST} already open; skipping."
+            fi
+          fi
+
+  # ---------------------------------------------------------------------------
+  # Summary: fail the whole nightly if any critical job failed
+  # ---------------------------------------------------------------------------
+  nightly-result:
+    name: Nightly result
+    needs: [matrix, eval, audit, sqlite-vec-watcher]
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - name: Determine overall outcome
+        id: outcome
+        run: |
+          MATRIX="${{ needs.matrix.result }}"
+          EVAL="${{ needs.eval.result }}"
+          AUDIT="${{ needs.audit.result }}"
+
+          if [ "${MATRIX}" != "success" ] || [ "${EVAL}" != "success" ] || [ "${AUDIT}" != "success" ]; then
+            echo "status=failure" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=success" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create issue on overall nightly failure
+        if: steps.outcome.outputs.status == 'failure'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh issue create \
+            --repo "${{ github.repository }}" \
+            --title "[nightly] CI failure on $(date -u +%Y-%m-%d)" \
+            --body "One or more nightly jobs failed.\n\n| Job | Result |\n|-----|--------|\n| matrix | ${{ needs.matrix.result }} |\n| eval | ${{ needs.eval.result }} |\n| audit | ${{ needs.audit.result }} |\n| sqlite-vec-watcher | ${{ needs.sqlite-vec-watcher.result }} |\n\nWorkflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --label "bug"
+
+      - name: Exit with failure
+        if: steps.outcome.outputs.status == 'failure'
+        run: exit 1

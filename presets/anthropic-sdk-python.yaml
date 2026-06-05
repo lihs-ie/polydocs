@@ -1,0 +1,18 @@
+identifier: anthropic-sdk-python
+name: Anthropic SDK (Python)
+repo: https://github.com/anthropics/anthropic-sdk-python
+branch: main
+docs_path: .
+base_url: https://platform.claude.com/docs/en/api/sdks/python
+extensions:
+  - md
+description: Official Python client library for the Anthropic Claude API (Messages, streaming, tool use, batches).
+keywords:
+  - python
+  - anthropic
+  - claude
+  - llm
+  - api-client
+  - sdk
+  - messages-api
+  - generative-ai

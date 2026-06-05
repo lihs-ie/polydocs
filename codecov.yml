@@ -1,0 +1,25 @@
+# Codecov configuration (INF-018)
+# https://docs.codecov.com/docs/codecovyml-reference
+
+coverage:
+  status:
+    project:
+      default:
+        # Gate: workspace-wide coverage must be >= 80%
+        target: 80%
+        threshold: 1%   # allow up to 1% drop before flagging as failure
+    patch:
+      default:
+        # New code introduced in a PR must also reach 80%
+        target: 80%
+        threshold: 1%
+
+comment:
+  layout: "reach,diff,flags,files"
+  behavior: default
+  require_changes: false
+
+# Ignore generated files and test utilities from coverage accounting
+ignore:
+  - "crates/*/src/**/*_test.rs"
+  - "tests/**/*"

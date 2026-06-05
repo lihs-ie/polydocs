@@ -1,0 +1,19 @@
+identifier: nextjs
+name: "Next.js"
+repo: "https://github.com/vercel/next.js"
+branch: "canary"
+docs_path: "docs"
+base_url: "https://nextjs.org/docs"
+extensions:
+  - md
+  - mdx
+description: React framework for production with file-system routing, server-side rendering, and the App Router.
+keywords:
+  - react
+  - javascript
+  - typescript
+  - ssr
+  - app router
+  - vercel
+  - web framework
+  - fullstack

@@ -1,0 +1,18 @@
+identifier: echo
+name: Echo
+repo: https://github.com/labstack/echox
+branch: master
+docs_path: website/docs
+base_url: https://echo.labstack.com/docs
+extensions:
+  - md
+description: High performance, extensible, minimalist Go web framework for building HTTP services.
+keywords:
+  - go
+  - golang
+  - web framework
+  - http
+  - rest api
+  - routing
+  - middleware
+  - server

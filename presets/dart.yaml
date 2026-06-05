@@ -1,0 +1,18 @@
+identifier: dart
+name: Dart
+repo: https://github.com/dart-lang/site-www
+branch: main
+docs_path: src/content
+base_url: https://dart.dev
+extensions:
+  - md
+description: Official documentation for Dart, a client-optimized language for fast apps on any platform (web, mobile, desktop, server).
+keywords:
+  - dart
+  - programming-language
+  - flutter
+  - null-safety
+  - cross-platform
+  - pub
+  - google
+  - client-optimized

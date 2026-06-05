@@ -1,0 +1,18 @@
+identifier: svelte
+name: Svelte
+repo: https://github.com/sveltejs/svelte
+branch: main
+docs_path: documentation/docs
+base_url: https://svelte.dev/docs/svelte
+extensions:
+  - md
+description: Svelte is a compiler-based reactive UI framework for building web user interfaces with less boilerplate.
+keywords:
+  - svelte
+  - javascript
+  - typescript
+  - frontend
+  - ui-framework
+  - reactivity
+  - runes
+  - web-components

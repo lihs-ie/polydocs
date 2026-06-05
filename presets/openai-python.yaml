@@ -1,0 +1,18 @@
+identifier: openai-python
+name: OpenAI Python
+repo: https://github.com/openai/openai-python
+branch: main
+docs_path: .
+base_url: https://developers.openai.com/api/reference/python
+extensions:
+  - md
+description: Official Python library (Stainless-generated) for the OpenAI REST API, with sync/async httpx clients and full type definitions.
+keywords:
+  - python
+  - openai
+  - llm
+  - api-client
+  - sdk
+  - gpt
+  - embeddings
+  - async

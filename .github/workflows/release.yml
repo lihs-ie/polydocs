@@ -1,0 +1,332 @@
+name: Release
+
+# Triggered by a version tag push: v1.2.3
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. v1.0.0)"
+        required: true
+
+permissions:
+  contents: write  # create GitHub Release and upload assets
+  id-token: write  # required for crates.io trusted publishing (OIDC)
+
+env:
+  CARGO_TERM_COLOR: always
+  # Enable all optional features for release binaries (INF-007)
+  CARGO_FEATURES: vector,asciidoc,rst
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Plan: cargo-dist generates the build plan (targets, checksums, etc.)
+  # ---------------------------------------------------------------------------
+  plan:
+    name: Plan release
+    runs-on: ubuntu-24.04
+    outputs:
+      plan: ${{ steps.dist-plan.outputs.plan }}
+      tag: ${{ steps.dist-plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+
+      - name: Install cargo-dist
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf \
+            https://github.com/axodotdev/cargo-dist/releases/download/v0.24.0/cargo-dist-installer.sh \
+            | bash -s -- --yes
+
+      - name: Run cargo-dist plan
+        id: dist-plan
+        run: |
+          cargo dist plan --output-format=json > dist-plan.json
+          echo "plan=$(cat dist-plan.json | jq -c .)" >> "$GITHUB_OUTPUT"
+          echo "tag=${GITHUB_REF_NAME:-${{ github.event.inputs.tag }}}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload plan artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-plan
+          path: dist-plan.json
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # Build: 5 platform binaries (native runners — INF-008)
+  # ---------------------------------------------------------------------------
+  build:
+    name: Build ${{ matrix.label }}
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # INF-008 target matrix
+          - label: linux-x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - label: linux-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - label: macos-x86_64
+            runner: macos-13
+            target: x86_64-apple-darwin
+          - label: macos-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+          - label: windows-x86_64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install cargo-dist
+        shell: bash
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf \
+            https://github.com/axodotdev/cargo-dist/releases/download/v0.24.0/cargo-dist-installer.sh \
+            | bash -s -- --yes
+
+      - name: Install NASM (Windows — required for sqlite bundled build)
+        if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          cargo dist build \
+            --target ${{ matrix.target }} \
+            --output-format=json \
+            > dist-build-${{ matrix.label }}.json
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.label }}
+          path: |
+            target/${{ matrix.target }}/release/polydocs*
+            dist-build-${{ matrix.label }}.json
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # Generate SBOM (CycloneDX 1.5 — INF-009)
+  # ---------------------------------------------------------------------------
+  sbom:
+    name: Generate SBOM
+    needs: plan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-cyclonedx
+        run: cargo install cargo-cyclonedx --locked
+
+      - name: Generate SBOM
+        run: cargo cyclonedx --format json --spec-version 1.5
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: "*.cdx.json"
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # Publish: create GitHub Release, upload assets, publish to crates.io
+  # ---------------------------------------------------------------------------
+  publish:
+    name: Publish release
+    needs: [plan, build, sbom]
+    runs-on: ubuntu-24.04
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-dist
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf \
+            https://github.com/axodotdev/cargo-dist/releases/download/v0.24.0/cargo-dist-installer.sh \
+            | bash -s -- --yes
+
+      # Download all per-platform build artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+
+      - name: Download SBOM
+        uses: actions/download-artifact@v4
+        with:
+          name: sbom
+          path: dist-artifacts/sbom
+
+      - name: Assemble dist directory
+        shell: bash
+        run: |
+          mkdir -p dist/artifacts
+          TAG="${GITHUB_REF_NAME:-${{ github.event.inputs.tag }}}"
+
+          # Copy each platform's binary and create archive + checksum
+          for platform in linux-x86_64 linux-arm64 macos-x86_64 macos-arm64; do
+            src="dist-artifacts/dist-${platform}"
+            target_map_linux_x86_64="x86_64-unknown-linux-gnu"
+            target_map_linux_arm64="aarch64-unknown-linux-gnu"
+            target_map_macos_x86_64="x86_64-apple-darwin"
+            target_map_macos_arm64="aarch64-apple-darwin"
+            varname="target_map_${platform//-/_}"
+            triple="${!varname}"
+            archive_name="polydocs-${TAG}-${triple}"
+
+            mkdir -p "dist/artifacts/${archive_name}"
+            cp "${src}/polydocs" "dist/artifacts/${archive_name}/" 2>/dev/null || true
+            cp "${src}/polydocs-mcp" "dist/artifacts/${archive_name}/" 2>/dev/null || true
+
+            (cd "dist/artifacts" && \
+              tar czf "${archive_name}.tar.gz" "${archive_name}" && \
+              sha256sum "${archive_name}.tar.gz" > "${archive_name}.tar.gz.sha256")
+          done
+
+          # Windows
+          src="dist-artifacts/dist-windows-x86_64"
+          archive_name="polydocs-${TAG}-x86_64-pc-windows-msvc"
+          mkdir -p "dist/artifacts/${archive_name}"
+          cp "${src}/polydocs.exe" "dist/artifacts/${archive_name}/" 2>/dev/null || true
+          cp "${src}/polydocs-mcp.exe" "dist/artifacts/${archive_name}/" 2>/dev/null || true
+          (cd "dist/artifacts" && \
+            zip -r "${archive_name}.zip" "${archive_name}" && \
+            sha256sum "${archive_name}.zip" > "${archive_name}.zip.sha256")
+
+          # SBOM
+          cp dist-artifacts/sbom/*.cdx.json "dist/artifacts/" 2>/dev/null || true
+
+      - name: Extract changelog for this version
+        id: changelog
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME:-${{ github.event.inputs.tag }}}"
+          VERSION="${TAG#v}"
+          # Extract changelog section between this version header and the next
+          awk "/^## \[?${VERSION}\]?/{found=1; next} found && /^## /{exit} found{print}" CHANGELOG.md \
+            > release-notes.md || echo "No changelog entry found for ${VERSION}." > release-notes.md
+
+      - name: Create GitHub Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME:-${{ github.event.inputs.tag }}}"
+          gh release create "${TAG}" \
+            --title "polydocs ${TAG}" \
+            --notes-file release-notes.md \
+            dist/artifacts/polydocs-*.tar.gz \
+            dist/artifacts/polydocs-*.tar.gz.sha256 \
+            dist/artifacts/polydocs-*.zip \
+            dist/artifacts/polydocs-*.zip.sha256 \
+            dist/artifacts/*.cdx.json
+
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          # Only the presentation crate is the public-facing binary; publish it.
+          # workspace crates are publish = false per workspace.package.publish.
+          # If crates.io publishing is configured per-crate, adjust accordingly.
+          cargo publish --package polydocs-presentation --no-verify
+
+      - name: Update Homebrew tap (PR to lihs-ie/homebrew-polydocs)
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME:-${{ github.event.inputs.tag }}}"
+          VERSION="${TAG#v}"
+
+          # Compute SHA256 for macOS archives (formula requires them)
+          SHA_ARM=$(sha256sum "dist/artifacts/polydocs-${TAG}-aarch64-apple-darwin.tar.gz" | awk '{print $1}')
+          SHA_X86=$(sha256sum "dist/artifacts/polydocs-${TAG}-x86_64-apple-darwin.tar.gz" | awk '{print $1}')
+
+          # Clone tap repository
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/lihs-ie/homebrew-polydocs.git" tap
+          cd tap
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          # Write updated formula
+          cat > Formula/polydocs.rb << RUBY
+          class Polydocs < Formula
+            desc "Local docs context provider for AI coding agents"
+            homepage "https://github.com/lihs-ie/polydocs"
+            version "${VERSION}"
+            license "MIT OR Apache-2.0"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/lihs-ie/polydocs/releases/download/${TAG}/polydocs-${TAG}-aarch64-apple-darwin.tar.gz"
+                sha256 "${SHA_ARM}"
+              else
+                url "https://github.com/lihs-ie/polydocs/releases/download/${TAG}/polydocs-${TAG}-x86_64-apple-darwin.tar.gz"
+                sha256 "${SHA_X86}"
+              end
+            end
+
+            def install
+              bin.install "polydocs"
+              bin.install "polydocs-mcp"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/polydocs --version")
+            end
+          end
+          RUBY
+
+          git add Formula/polydocs.rb
+          git commit -m "feat(formula): bump polydocs to ${VERSION}"
+
+          BRANCH="release/${VERSION}"
+          git checkout -b "${BRANCH}"
+          git push origin "${BRANCH}"
+
+          # Open PR back to the tap's default branch
+          gh pr create \
+            --repo lihs-ie/homebrew-polydocs \
+            --base main \
+            --head "${BRANCH}" \
+            --title "feat(formula): bump polydocs to ${VERSION}" \
+            --body "Automated formula update from polydocs release ${TAG}." \
+          || echo "PR already exists or creation skipped"

@@ -1,0 +1,18 @@
+identifier: httpx
+name: HTTPX
+repo: https://github.com/encode/httpx
+branch: master
+docs_path: docs
+base_url: https://www.python-httpx.org/
+extensions:
+  - md
+description: A next-generation, broadly requests-compatible HTTP client for Python with sync/async APIs and HTTP/1.1 + HTTP/2 support.
+keywords:
+  - python
+  - http-client
+  - async
+  - asyncio
+  - http2
+  - requests-compatible
+  - rest
+  - encode
